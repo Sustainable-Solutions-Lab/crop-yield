@@ -222,9 +222,14 @@ def main() -> int:
     print("\n== 1. grid on the inner split", flush=True)
     inner = {g: _jobs(table, "qdann", *g, inner=True) for g in grid}
     _run(table, [j for jobs in inner.values() for j in jobs], done, log)
-    rows = {g: {m: _mean(done, jobs, m) for m in ("r2", "within_year_r2")} for g, jobs in inner.items()}
+    # chosen on the pooled R2 as for Iowa; within-state-year is reported, not used
+    rows = {
+        g: {m: _mean(done, jobs, m) for m in ("r2", "within_year_r2", "within_state_year_r2")}
+        for g, jobs in inner.items()
+    }
     for (d, e), row in rows.items():
-        print(f"dropout {d:.1f} epochs {e:5d}  inner R2 {row['r2']:6.3f}  within-year {row['within_year_r2']:6.3f}")
+        print(f"dropout {d:.1f} epochs {e:5d}  inner R2 {row['r2']:6.3f}  within-year"
+              f" {row['within_year_r2']:6.3f}  within-state-year {row['within_state_year_r2']:6.3f}")
     dropout, epochs = max(rows, key=lambda g: rows[g]["r2"])
     print(f"chosen: dropout {dropout} epochs {epochs}", flush=True)
 
@@ -247,21 +252,24 @@ def main() -> int:
             if not m.startswith("per_year_mean_nrmse")
         }
     # pooled over each fold's years, from per-year SSE, then averaged over folds
-    pooled, within = [], []
+    pooled, within, state_year = [], [], []
     for s in SEEDS:
         held = train.split(table, seed=s)[1][weather.LABEL_COLUMN].to_numpy()
         runs = [done[_key(loyo[y][s])]["result"] for y in years]
         sse = sum(r["rmse"] ** 2 * r["n_test"] for r in runs)
         pooled.append(1 - sse / float(((held - held.mean()) ** 2).sum()))
         within.append(statistics.mean(r["r2"] for r in runs))
+        state_year.append(statistics.mean(r["within_state_year_r2"] for r in runs))
     summary["leave_one_year_out"] = {
         "r2": statistics.mean(pooled),
         "within_year_r2": statistics.mean(within),
+        # each year's pooled within-state R2, averaged over years
+        "within_state_year_r2": statistics.mean(state_year),
     }
     summary["baselines"] = {
         name: {
             m: statistics.mean(done[_key(j)]["result"][name][m] for j in base)
-            for m in ("r2", "within_year_r2", "rmse")
+            for m in ("r2", "within_year_r2", "within_state_year_r2", "rmse")
         }
         for name in ("ridge", "random_forest", "dnn")
     }

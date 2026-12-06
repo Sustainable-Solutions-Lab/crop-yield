@@ -75,6 +75,27 @@ def test_the_per_year_mean_falls_back_for_an_unseen_year():
     assert not baseline.isnan().any()
 
 
+def test_within_r2_is_measured_against_each_groups_own_mean():
+    # group a: y 1,2,3 (mean 2, SS 2); group b: y 10,20,30 (mean 20, SS 200); c: 2 rows, skipped
+    y = torch.tensor([1.0, 2, 3, 10, 20, 30, 5, 6])
+    yhat = torch.tensor([1.0, 2, 4, 10, 20, 20, 0, 0])  # SSE 1 + 100 in a and b
+    groups = numpy.array(["a"] * 3 + ["b"] * 3 + ["c"] * 2)
+    assert train.within_r2(y, yhat, groups) == pytest.approx(1 - 101 / 202)
+    # predicting each group's true mean scores 0, however far apart the groups are
+    means = torch.tensor([2.0] * 3 + [20.0] * 3 + [0, 0])
+    assert train.within_r2(y, means, groups) == pytest.approx(0.0)
+
+
+def test_the_state_year_mean_falls_back_to_the_year_mean():
+    trained = pandas.DataFrame(
+        {"fips": ["19001", "19003", "20001", "20003"], "year": [2010] * 4,
+         "yield_t_ha": [10.0, 12.0, 6.0, 8.0]}
+    )
+    held = pandas.DataFrame({"fips": ["19005", "20005", "31001"], "year": [2010] * 3})
+    baseline = train.state_year_mean(trained, held)
+    assert baseline.tolist() == pytest.approx([11.0, 7.0, 9.0])  # NE 31: no state-year, year mean
+
+
 def test_the_model_beats_the_per_year_mean_on_a_county_signal():
     """The Phase 5 gate, on data where the answer is known.
 

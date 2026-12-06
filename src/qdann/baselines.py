@@ -89,6 +89,7 @@ def evaluate(
             y=test_y,
             yhat=torch.tensor(yhat, dtype=torch.float32),
             years=held["year"].to_numpy(),
+            groups=train.state_years(held),
         )
         for name, yhat in predicted.items()
     }

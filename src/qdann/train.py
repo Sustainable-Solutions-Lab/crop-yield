@@ -388,8 +388,29 @@ def within_year_r2(y: torch.Tensor, yhat: torch.Tensor, years: numpy.ndarray) ->
     return float(numpy.mean(values)) if values else float("nan")
 
 
+def within_r2(y: torch.Tensor, yhat: torch.Tensor, groups: numpy.ndarray) -> float:
+    """Eq. 17 against each group's own mean instead of the overall mean, pooled over the
+    groups with at least 3 rows. With state-year groups it is the share of the variance
+    left inside one state and year that the model explains: across states, half a year's
+    yield variance is between states, so the pooled and within-year R2 credit a model for
+    telling Nebraska from Kentucky. 0 is predicting each group's true mean; a group-level
+    bias pushes it below."""
+    frame = pandas.DataFrame({"g": groups, "y": y.numpy(), "e": (y - yhat).numpy()})
+    frame = frame[frame.groupby("g")["y"].transform("size") >= 3]
+    ss = float(((frame["y"] - frame.groupby("g")["y"].transform("mean")) ** 2).sum())
+    return 1 - float((frame["e"] ** 2).sum()) / ss if ss > 0 else float("nan")
+
+
+def state_years(frame: pandas.DataFrame) -> numpy.ndarray:
+    """Each row's state and year as one key, the groups of `within_r2`."""
+    return (frame["fips"].str[:2] + "-" + frame["year"].astype(str)).to_numpy()
+
+
 def scores(
-    y: torch.Tensor, yhat: torch.Tensor, years: numpy.ndarray | None = None
+    y: torch.Tensor,
+    yhat: torch.Tensor,
+    years: numpy.ndarray | None = None,
+    groups: numpy.ndarray | None = None,
 ) -> dict[str, float]:
     ret = {
         "r2": r_squared(y=y, yhat=yhat),
@@ -398,6 +419,8 @@ def scores(
     }
     if years is not None:
         ret["within_year_r2"] = within_year_r2(y=y, yhat=yhat, years=years)
+    if groups is not None:
+        ret["within_state_year_r2"] = within_r2(y=y, yhat=yhat, groups=groups)
     return ret
 
 
@@ -488,6 +511,16 @@ def per_year_mean(train: pandas.DataFrame, test: pandas.DataFrame) -> torch.Tens
     """
     means = train.groupby("year")[weather.LABEL_COLUMN].mean()
     predicted = test["year"].map(means).fillna(train[weather.LABEL_COLUMN].mean())
+    return torch.tensor(predicted.to_numpy(), dtype=torch.float32)
+
+
+def state_year_mean(train: pandas.DataFrame, test: pandas.DataFrame) -> torch.Tensor:
+    """The training counties' mean yield in the test row's state and year, else
+    `per_year_mean`: the baseline for a table that spans states, where the per-year mean
+    leaves the between-state variance for the model to collect."""
+    means = train.groupby(state_years(train))[weather.LABEL_COLUMN].mean()
+    fallback = pandas.Series(per_year_mean(train, test).numpy(), index=test.index)
+    predicted = pandas.Series(state_years(test), index=test.index).map(means).fillna(fallback)
     return torch.tensor(predicted.to_numpy(), dtype=torch.float32)
 
 
@@ -642,16 +675,16 @@ def evaluate(
         # (point, bounds) per head, in t/ha; the mean of heads is predict.Ensemble's
         members = [(p * std + mean, b * std + mean) for p, _, b in (m(test_x) for m in models)]
     yhat, bounds = (torch.stack(o).mean(0) for o in zip(*members))
-    years = test["year"].to_numpy()
-    baseline = per_year_mean(train, test)
-    ret = (
-        scores(y=test_y, yhat=yhat, years=years)
-        | {
-            f"per_year_mean_{name}": value
-            for name, value in scores(y=test_y, yhat=baseline, years=years).items()
+    years, groups = test["year"].to_numpy(), state_years(test)
+    ret = scores(y=test_y, yhat=yhat, years=years, groups=groups)
+    for baseline in (per_year_mean, state_year_mean):
+        ret |= {
+            f"{baseline.__name__}_{name}": value
+            for name, value in scores(
+                y=test_y, yhat=baseline(train, test), years=years, groups=groups
+            ).items()
         }
-        | {"n_test": float(len(test))}
-    )
+    ret["n_test"] = float(len(test))
     if interval_weight > 0:
         _, calibration = split(test, holdout=0.5, seed=seed)
         calibrate = test.index.isin(calibration.index)
