@@ -317,3 +317,52 @@ def test_variance_head_learns_the_curvature_term():
         assert torch.corrcoef(torch.stack([term, true]))[0, 1] > 0.6
         # without v the head is g alone: what pixels are predicted with
         assert torch.equal(model(xbar)[0], model.g(xbar)[0])
+
+
+def test_lambda_zero_leaves_the_yield_head_as_if_no_adversary():
+    generator = torch.Generator().manual_seed(0)
+    x, t = torch.randn(300, 5, generator=generator), torch.randn(300, 5, generator=generator) + 1
+    y = x[:, 0]
+    kw = dict(source_x=x, source_y=y, target_x=t, quantile=False, epochs=5, dropout=0.0)
+    models = [train.fit(**kw), train.fit(**kw, adversarial=True, lambda_=0.0),
+              train.fit(**kw, adversarial=True, lambda_=1.0)]
+    with torch.no_grad():
+        off, zero, one = (m(t)[0] for m in models)
+    assert torch.equal(off, zero)
+    assert not torch.equal(off, one)
+
+
+def test_domain_bn_leaves_exact_target_statistics_even_for_sorted_rows():
+    generator = torch.Generator().manual_seed(0)
+    x = torch.randn(300, 5, generator=generator)
+    # sorted, two clusters: chunks taken in order would each see one cluster only
+    t = torch.cat([torch.randn(125_000, 5, generator=generator) - 3,
+                   torch.randn(125_001, 5, generator=generator) + 3])
+    model = train.fit(source_x=x, source_y=x[:, 0], target_x=t, quantile=False, epochs=3,
+                      dropout=0.0, domain_bn=True)
+    norms = [m for m in model.features if isinstance(m, torch.nn.BatchNorm1d)]
+    h = t
+    with torch.no_grad():
+        for layer in model.features:
+            if isinstance(layer, torch.nn.BatchNorm1d):
+                # the exact statistics of this layer's input over all of t, upstream layers
+                # normalized with their own exact statistics
+                assert torch.allclose(layer.running_mean, h.mean(0), atol=2e-3)
+                assert torch.allclose(layer.running_var, h.var(0), rtol=2e-3, atol=1e-4)
+            h = layer(h)
+    assert all(m.momentum == 0.1 and not m.training for m in norms)
+
+
+def test_domain_bn_discriminator_still_sees_a_shape_shift():
+    """Per-domain BatchNorm in G_f removes a pure mean or scale shift by design (AdaBN), so
+    the shift here is in shape: skewed target, Gaussian source, same mean and variance. G_d
+    must read both domains as one batch to see it; run per domain it scores 0.48."""
+    from qdann import semisynth
+
+    generator = torch.Generator().manual_seed(0)
+    x = torch.randn(1000, 5, generator=generator)
+    t = torch.empty(5000, 5).exponential_(generator=generator) - 1
+    unseen_x = torch.randn(500, 5, generator=generator)
+    model = train.fit(source_x=x, source_y=x[:, 0], target_x=t, quantile=False, epochs=30,
+                      dropout=0.0, domain_bn=True, adversarial=True, lambda_=0.0)
+    assert semisynth.discriminator_accuracy(model, unseen_x, t, seed=0, domain_bn=True) > 0.65

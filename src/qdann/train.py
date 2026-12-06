@@ -40,7 +40,7 @@ from qdann.losses import (
     quantile_loss,
     update_quantile_weights,
 )
-from qdann.model import DROPOUT, QDANN
+from qdann.model import DROPOUT, QDANN, GradientReversal
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +83,10 @@ def fit(
     interval_weight: float = 0.0,
     source_years: torch.Tensor | None = None,
     target_years: torch.Tensor | None = None,
+    lambda_: float = 1.0,
+    domain_bn: bool = False,
+    drop_last: bool = False,
+    permute_domains: bool = False,
 ) -> QDANN:
     """Train QDANN, or the same model with the adversarial branch switched off.
 
@@ -103,6 +107,17 @@ def fit(
     `interval_weight` > 0 adds q10/q90 outputs trained on plain pinball losses, scaled by
     it; Eq. 7 and Eqs. 8-11 still act on output 0 alone. 0 is the paper's model, bit for
     bit. .claude/AMBIGUITIES.md #23
+
+    `lambda_` scales the reversed gradient (the paper's 1; SPEC §3.1). `domain_bn` runs
+    source and target through G_f as two batches, so its BatchNorm normalizes each domain
+    on its own statistics; G_y reads the source features, and G_d reads both domains as one
+    batch, so it still sees what separates them. Afterwards every BatchNorm's running
+    statistics are set to the target's (AdaBN, Li et al. 2018): the returned model is for
+    target rows. `drop_last` skips each epoch's short final batch. Off, all three are the
+    paper's model bit for bit. Research arms (P1 pre-registration).
+
+    `permute_domains` shuffles the domain labels in every batch: the adversary keeps its
+    capacity and gradient noise but gets no domain signal (an exploratory control).
     """
     torch.manual_seed(seed)
     # one thread: as fast as more at these sizes, and a seed's result otherwise depends
@@ -113,7 +128,7 @@ def fit(
     weight_update_at = epochs // 2 if weight_update_at is None else weight_update_at
     model = QDANN(
         n_features=source_x.shape[1],
-        lambda_=1.0 if adversarial else 0.0,
+        lambda_=lambda_ if adversarial else 0.0,
         dropout=dropout,
         intervals=interval_weight > 0,
     )
@@ -131,7 +146,7 @@ def fit(
         batches = torch.randperm(len(source_x)).split(batch_size)
         # BatchNorm1d raises on a batch of one, and a county holdout leaves an arbitrary
         # row count behind
-        if len(batches[-1]) == 1:
+        if len(batches[-1]) == 1 or (drop_last and len(batches[-1]) < batch_size):
             batches = batches[:-1]
         for batch in batches:
             x, n = source_x[batch], len(batch)
@@ -140,7 +155,14 @@ def fit(
                 # per-domain normalization statistics (.claude/AMBIGUITIES.md #6)
                 pick = torch.randint(len(target_x), (n,)) if draw is None else draw(batch)
                 x = torch.cat([x, target_x[pick]])
-            yhat, logit, bounds = model(x)
+            if domain_bn and target_x is not None:
+                f = torch.cat([model.features(x[:n]), model.features(x[n:])])
+                out = model.yield_head(f[:n])
+                yhat, bounds = out[:, 0], out[:, 1:]
+                reversed_f = GradientReversal.apply(f, model.lambda_)
+                logit = model.discriminator(reversed_f).squeeze(-1)
+            else:
+                yhat, logit, bounds = model(x)
             batch_weights = None if sample_weights is None else sample_weights[batch]
             loss = (
                 quantile_loss(
@@ -165,13 +187,36 @@ def fit(
                     for i, q in enumerate((0.1, 0.9))
                 )
             if adversarial:
-                loss = loss + domain_loss(
-                    logit=logit, d=torch.cat([torch.ones(n), torch.zeros(n)])
-                )
+                d = torch.cat([torch.ones(n), torch.zeros(n)])
+                if permute_domains:
+                    d = d[torch.randperm(len(d))]
+                loss = loss + domain_loss(logit=logit, d=d)
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
+    if domain_bn and target_x is not None:
+        target_statistics(model, target_x)
     return model.eval()
+
+
+def target_statistics(model: torch.nn.Module, x: torch.Tensor, chunk: int = 100_000) -> None:
+    """Every BatchNorm's running mean and variance set to their exact values over `x`
+    (AdaBN), weights unchanged. momentum None averages the chunks with equal weight, so they
+    are cut equal to within a row, from a fixed shuffle: chunks of sorted rows would drop
+    the between-chunk variance."""
+    norms = [m for m in model.modules() if isinstance(m, torch.nn.BatchNorm1d)]
+    model.eval()
+    for m in norms:
+        m.reset_running_stats()
+        m.momentum = None
+        m.train()
+    with torch.no_grad():
+        rows = torch.randperm(len(x), generator=torch.Generator().manual_seed(0))
+        for part in torch.tensor_split(x[rows], -(-len(x) // chunk)):
+            model(part)
+    for m in norms:
+        m.momentum = 0.1
+    model.eval()
 
 
 def same_year(source_years: torch.Tensor, target_years: torch.Tensor):
@@ -235,8 +280,10 @@ class VarHead(torch.nn.Module):
     A county label is E[f(pixel)] ~ f(xbar) + 1/2 tr(H V) (second order; exact for a
     quadratic f with V's ddof 0). Trained on county rows with their V, g is pushed toward f
     itself rather than f smoothed by the county's spread; pixels are predicted with v None,
-    i.e. V = 0, which the term's linearity in v makes a principled limit, not an
-    extrapolation. h is linear in x: a free h(x) is not identified against g.
+    i.e. V = 0. That IS an extrapolation: county V varies little around its mean (CV ~0.3),
+    so h(x).V aliases part of g's signal, and dropping it at V = 0 compresses the pixel
+    map (synth v2 and the ladder: worse than the plain head everywhere). Research only.
+    h is linear in x: a free h(x) is not identified against g.
     # ponytail: diagonal V only; add covariances if a correlated-curvature truth needs them.
     Returns a tuple like QDANN, so `model(x)[0]` callers work unchanged.
     """
