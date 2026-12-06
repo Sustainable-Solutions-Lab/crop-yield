@@ -37,6 +37,7 @@ STEPS = 6000
 BATCH = 256
 N_FOLDS = 5
 N_SPURIOUS = 5
+Z_CAP = 5.0  # generator scale: features capped at ±5 SD
 
 
 @dataclasses.dataclass
@@ -69,6 +70,9 @@ def load(bags: pathlib.Path = pathlib.Path("data/bags"),
     mean, std = z.mean(0, dtype=numpy.float64), z.std(0, dtype=numpy.float64)
     z -= mean.astype(numpy.float32)
     z /= std.astype(numpy.float32)
+    # 0.7% of pixels reach |z| 37 and set T2's κ (60% of its variance from 0.1% of pixels);
+    # capped before anything is derived from z (§10, 2026-12-05)
+    numpy.clip(z, -Z_CAP, Z_CAP, out=z)
     rows = keys.merge(table, how="left")
     county = (rows[FEATURES].to_numpy() - mean) / std
     offset = (county - group_mean(z, group, len(keys))).astype(numpy.float32)
@@ -151,6 +155,24 @@ def folds(px: Pixels) -> list[numpy.ndarray]:
     return numpy.array_split(numpy.random.default_rng(0).permutation(counties), N_FOLDS)
 
 
+def discriminator_accuracy(model, source: torch.Tensor, target: torch.Tensor, seed: int,
+                           domain_bn: bool) -> float:
+    """G_d's own accuracy on held-out counties' rows and as many of their pixels, normalized as
+    in training (per-domain arms: G_f per domain on batch statistics, on a copy). Meaningful
+    only for arms that train G_d (the adversarial ones); see `domain_probe_accuracy`."""
+    n = min(len(source), len(target))
+    target = target[torch.randperm(len(target), generator=torch.Generator().manual_seed(seed))[:n]]
+    source = source[:n]
+    with torch.no_grad():
+        if domain_bn:
+            m = copy.deepcopy(model).train()
+            logit = m.discriminator(torch.cat([m.features(source), m.features(target)])).squeeze(-1)
+        else:
+            logit = model.eval()(torch.cat([source, target]))[1]
+    d = torch.cat([torch.ones(n), torch.zeros(n)])
+    return float(((logit > 0).float() == d).float().mean())
+
+
 def domain_probe_accuracy(model, source: torch.Tensor, target: torch.Tensor, seed: int,
                           domain_bn: bool) -> float:
     """How separable the two domains are in G_f's output: 5-fold accuracy of a fresh
@@ -192,6 +214,7 @@ ARMS = {  # §4: fit keyword arguments beyond the shared recipe
     # exploratory (scope_2026-12-05.md): DANN λ=1 whose adversary sees shuffled domain labels
     "dann_perm": {"target": True, "domain_bn": True, "adversarial": True, "lambda_": 1.0,
                   "permute_domains": True},
+    "dann_shared_perm": {"target": True, "adversarial": True, "lambda_": 1.0, "permute_domains": True},
     # source rows reweighted by a density ratio, pixel-trained upper bound, Ferguson-style
     # pseudo-bags (exploratory): all source-only recipes on different rows
     "iw": {}, "pixel": {}, "pseudobag": {},
@@ -228,6 +251,7 @@ def within(group: numpy.ndarray, pred: numpy.ndarray, y: numpy.ndarray) -> panda
         "rmse": numpy.sqrt(mean((a - b) ** 2)),
         "rmse_rescaled": sb * numpy.sqrt(numpy.maximum(2 - 2 * r, 0)),
         "bias": mean(pred) - mean(y),
+        "mean_truth": mean(y),  # with bias: county-level skill of the pixel means
     })
 
 
@@ -300,9 +324,12 @@ def run(px: Pixels, data: dict, fold: int, seed: int, arms: list[str]) -> tuple[
                "train_sd_over_truth_sd": float(pred[train_pix].std() / pix_truth_sd),
                "finite": bool(numpy.isfinite(pred).all())}
         if model is not None:  # source-only too: the no-alignment baseline
-            rec["domain_probe_accuracy"] = domain_probe_accuracy(
-                model, scale(county[held]), pix_x[torch.from_numpy(test_pix)], seed,
-                ARMS[arm].get("domain_bn", False))
+            args = (model, scale(county[held]), pix_x[torch.from_numpy(test_pix)], seed,
+                    ARMS[arm].get("domain_bn", False))
+            rec["domain_probe_accuracy"] = domain_probe_accuracy(*args)
+            if ARMS[arm].get("adversarial"):  # a linear probe is near-blind after per-domain BN
+                rec["discriminator_accuracy"] = discriminator_accuracy(*args)
+            rec["n_train_rows"] = len(x)
         if arm == "mlp":  # k0 (§4 shrink-fixed): county-row vs pixel prediction variance per year
             with torch.no_grad():
                 cpred = model(scale(county))[0].numpy() * ystd + ymean
@@ -360,7 +387,7 @@ def cells() -> list[dict]:
     out += [{"set": "control", "family": f, "level": lv, "shrink": 1.0, "eta": 0.0, "regime": "control",
              "arms": REGIME_ARMS} for f, lv in TRUTHS if f in ("T1", "T2", "T3")]
     out += [{"set": "central", "family": f, "level": lv, "shrink": 1.0, "eta": 0.0, "regime": "aggregation",
-             "arms": ["qdann", "pixel", "iw", "dann_perm", "pseudobag"]} for f, lv in TRUTHS]
+             "arms": ["qdann", "pixel", "iw", "dann_perm", "dann_shared_perm", "pseudobag"]} for f, lv in TRUTHS]
     out += [{"set": "t6", "family": "T6", "level": 0.0, "shrink": 1.0, "eta": 0.0, "regime": "aggregation",
              "arms": CORE_ARMS}]
     return out

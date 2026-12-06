@@ -366,3 +366,21 @@ def test_domain_bn_discriminator_still_sees_a_shape_shift():
     model = train.fit(source_x=x, source_y=x[:, 0], target_x=t, quantile=False, epochs=30,
                       dropout=0.0, domain_bn=True, adversarial=True, lambda_=0.0)
     assert semisynth.discriminator_accuracy(model, unseen_x, t, seed=0, domain_bn=True) > 0.65
+
+
+def test_permuted_domain_labels_leave_the_discriminator_nothing_to_learn():
+    """lambda 0: G_d trains on the labels but sends nothing back, so with true labels it
+    learns an obvious mean shift; with shuffled labels it does not."""
+    from qdann import semisynth
+
+    generator = torch.Generator().manual_seed(0)
+    x = torch.randn(1000, 5, generator=generator)
+    t = torch.randn(5000, 5, generator=generator) + 3
+    held_x, held_t = torch.randn(500, 5, generator=generator), torch.randn(500, 5, generator=generator) + 3
+    kw = dict(source_x=x, source_y=x[:, 0], target_x=t, quantile=False, epochs=30, dropout=0.0,
+              adversarial=True, lambda_=0.0)
+    true = semisynth.discriminator_accuracy(train.fit(**kw), held_x, held_t, seed=0, domain_bn=False)
+    shuffled = semisynth.discriminator_accuracy(train.fit(**kw, permute_domains=True), held_x, held_t,
+                                                seed=0, domain_bn=False)
+    # separable features let a head trained on noise line up with them by chance (0.35 here)
+    assert true > 0.95 and abs(shuffled - 0.5) < 0.3

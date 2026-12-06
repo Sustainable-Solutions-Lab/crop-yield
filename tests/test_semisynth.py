@@ -76,6 +76,8 @@ def test_load_lines_up_pixels_counties_and_the_source_table_whatever_their_row_o
     pix, table = [], []
     for i, (fips, year) in enumerate(keys):
         block = rng.normal(size=(20, len(f))) + i  # each county-year has its own mean
+        if i == 0:
+            block[0, 1] = 1e3  # an outlier pixel in a1, which the generator caps
         pix.append(pandas.DataFrame(block, columns=f).assign(fips=fips, year=year))
         table.append({"fips": fips, "year": year, "yield_t_ha": 10.0 + i, **dict(zip(f, block.mean(0) + 0.5))})
     pix = pandas.concat(pix).sample(frac=1, random_state=0)  # shuffled
@@ -92,6 +94,7 @@ def test_load_lines_up_pixels_counties_and_the_source_table_whatever_their_row_o
     means = semisynth.group_mean(px.z, px.group, 3)[:, 0]
     assert means[0] < means[1] < means[2]
     assert numpy.allclose(px.offset[:, 0], px.offset[0, 0], atol=1e-4) and px.offset[0, 0] > 0
+    assert numpy.abs(px.z).max() == semisynth.Z_CAP
 
 
 def test_domain_probe_separates_shifted_domains_only():
