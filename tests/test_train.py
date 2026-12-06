@@ -117,15 +117,10 @@ def test_the_vae_filter_drops_source_rows_and_still_scores():
     scores = train.evaluate(
         source, epochs=20, target=target, vae_filter=True, crop="maize"
     )
-    assert set(scores) == {
-        "r2",
-        "rmse",
-        "nrmse",
-        "per_year_mean_r2",
-        "per_year_mean_rmse",
-        "per_year_mean_nrmse",
-        "within_year_r2",
-        "per_year_mean_within_year_r2",
+    metrics = {"r2", "rmse", "nrmse", "within_year_r2", "within_state_year_r2"}
+    assert set(scores) == metrics | {
+        f"{b}_{m}" for b in ("per_year_mean", "state_year_mean") for m in metrics
+    } | {
         "n_test",
         "domain_accuracy",
         "pixel_county_rmse",
