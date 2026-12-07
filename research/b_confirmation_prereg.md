@@ -260,4 +260,21 @@ Otherwise R-mech is inconclusive, and R-HEQ "not shown".
 
 ## 9. Amendments after locking
 
-(none)
+- **Amendment 1 (2026-12-06, after submission, before any score of the run existed). A row-matched
+  district rung for R-mech.** Raised by a side reviewer.
+  - **The confound:** the state rung trains on about 435 source rows per fold, the district rung on
+    about 2,554. A larger state-rung cost could come from data size rather than the spread gap.
+  - **The check:** `district_n` (`src/qdann/realdistrict_nmatch.py`). Per seed, 546 district-years
+    are drawn at random, the state rung's count, with their counties. That gives about 441 training
+    rows per fold. Arms: MLP, DANN λ=1, DANN-shared. Seeds, folds and recipe as §R.
+  - **The test, R-mech-n:** D_n = Δr_state − Δr_district_n. It uses the same bootstrap and rule
+    as R-mech (supported if 95% CI upper < 0, falsified if CI lower > 0), and the same
+    `research/analyze_nmatch.py` machinery.
+  - **How the two readings combine:**
+    - R-mech counts as evidence for the mechanism only if R-mech-n agrees.
+    - If R-mech is supported and R-mech-n is not, the state-rung gap is attributed to data size.
+  - **Limits:** `district_n` also has a smaller target pool (about 3,800 counties against 23,000)
+    and fewer test district-years, so its CI is wider. Share stays 0.82.
+  - **Lock and cost:** the lock files on Sherlock are unchanged. This amendment, the new module,
+    its sbatch and its analysis are hashed in `research/b_lock_manifest_amendment1.json` before
+    submission. About 5 CPU-hours.

@@ -1,0 +1,10 @@
+{
+ "written_utc": "2026-12-07T00:26:45+00:00",
+ "note": "Amendment 1 (row-matched district rung): sha256 before submission and before any score of the run existed",
+ "lock": {
+  "research/b_confirmation_prereg.md": "1f2961447e3a30033bcf4e97386e7fce0db68cc1d1bcf6a13041305f7208c4ec",
+  "src/qdann/realdistrict_nmatch.py": "7a0c2137b5c9482826a5416d7fe593421f6717f123bf1a75a933d00b51444b54",
+  "sherlock/realdistrict_nmatch.sbatch": "2ccf23e253e4129e560abbae041b1ecd070b033bbbc4bc465620e1ed4c0214d1",
+  "research/analyze_nmatch.py": "2d5d5c7d5bfc9c926a86f60f7f70525d1ad33f11ae8d674fc0e668f2d944959e"
+ }
+}

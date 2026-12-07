@@ -169,3 +169,21 @@ def test_realdistrict_tasks_cover_rungs_folds_and_seeds_once():
     seen = [(rung, fold, s) for i in range(realdistrict.n_tasks())
             for rung, fold, seeds in [realdistrict.task_spec(i)] for s in seeds]
     assert len(seen) == len(set(seen)) == 2 * 5 * 10
+
+
+def test_nmatch_subsample_keeps_whole_groups():
+    from qdann import realdistrict_nmatch
+
+    px = pixels(n_groups=60, m=4)
+    data = {"seen": px.z, "y": numpy.arange(len(px.z), dtype=float), "county": numpy.zeros((60, px.z.shape[1])),
+            "label": numpy.arange(60.0), "share": 0.5, "county_fips": numpy.arange(len(px.z))}
+    realdistrict_nmatch.N_KEEP, keep = 20, realdistrict_nmatch.N_KEEP
+    try:
+        sub, out = realdistrict_nmatch.subsample(px, data, seed=10)
+    finally:
+        realdistrict_nmatch.N_KEEP = keep
+    assert len(sub.keys) == 20 and sorted(set(sub.group)) == list(range(20))
+    # each kept group holds all of its original rows, and its label travels with it
+    for g in range(20):
+        orig = int(out["label"][g])
+        assert numpy.array_equal(out["y"][sub.group == g], data["y"][px.group == orig])
