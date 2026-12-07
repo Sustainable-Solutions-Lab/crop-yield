@@ -130,3 +130,42 @@ def test_grid_matches_the_preregistered_fit_counts():
         fits[c["set"]] = fits.get(c["set"], 0) + sum(a != "ridge" for a in c["arms"]) * 15
     assert fits["core"] == 4410 and fits["gap"] + fits["control"] == 1080 and fits["t6"] == 105
     assert semisynth.importance_weights.__doc__  # IW arm present
+
+
+def test_task_spec_keeps_v1_and_covers_the_b_grid_once():
+    for i in range(semisynth.n_tasks("v1")):  # v1's mapping must not move (grid_v1 is on disk)
+        assert semisynth.task_spec(i, "v1") == (semisynth.cells()[i // 5], i % 5, semisynth.SEEDS)
+    seen = [(c["set"], c["family"], fold, s) for i in range(semisynth.n_tasks("b"))
+            for c, fold, seeds in [semisynth.task_spec(i, "b")] for s in seeds]
+    assert semisynth.n_tasks("b") == 70 and len(seen) == len(set(seen)) == 7 * 5 * 10
+    assert not set(semisynth.B_SEEDS) & {*semisynth.SEEDS, *semisynth.PILOT["seeds"]}
+
+
+def test_shared_bn_arms_run_in_the_positive_control(monkeypatch):
+    monkeypatch.setattr(semisynth, "STEPS", 24)
+    monkeypatch.setattr(semisynth, "BATCH", 4)
+    monkeypatch.setattr(semisynth, "SUBSAMPLE", 120)
+    px = pixels(n_groups=60, m=20)
+    data = semisynth.world(px, "T1", 0.0, 1.0, 0.0, "control", seed=0)
+    rows, fits = semisynth.run(px, data, fold=0, seed=0, arms=semisynth.B_ARMS, fold_seed=1,
+                               rescore=semisynth.B_RESCORE)
+    rescored = {f"{a}@T" for a in semisynth.B_RESCORE}
+    assert set(rows.arm) == set(semisynth.B_ARMS) | rescored and all(f["finite"] for f in fits)
+    assert {f["arm"] for f in fits} == set(rows.arm)  # every scored arm has a fit record (§7)
+    r = rows.set_index(["arm", "group"]).r
+    assert not numpy.allclose(r["bnmix"], r["bnmix@T"])  # rescoring changed the statistics
+
+
+def test_b_folds_are_a_fresh_partition():
+    px = pixels(n_groups=60, m=5)
+    old, new = semisynth.folds(px, 0), semisynth.folds(px, semisynth.B_FOLD_SEED)
+    assert sorted(numpy.concatenate(new)) == sorted(numpy.concatenate(old))
+    assert any(set(a) != set(b) for a, b in zip(old, new))
+
+
+def test_realdistrict_tasks_cover_rungs_folds_and_seeds_once():
+    from qdann import realdistrict
+
+    seen = [(rung, fold, s) for i in range(realdistrict.n_tasks())
+            for rung, fold, seeds in [realdistrict.task_spec(i)] for s in seeds]
+    assert len(seen) == len(set(seen)) == 2 * 5 * 10

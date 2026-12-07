@@ -10,6 +10,14 @@
 # A rerun skips tasks whose task_NNNN.json exists. Then, on the laptop:
 #   rsync sherlock:'$SCRATCH/qdann/semisynth_v1/' data/semisynth/grid_v1/
 #
+# The B confirmation (research/b_confirmation_prereg.md): 70 tasks of ~50 min (75 worst),
+# pinned to one CPU type so a laptop (Intel Haswell/Broadwell) refit reproduces them bit for bit:
+#   sbatch --export=ALL,GRID=b -C CPU_SKU:E5-2640v4 --array=0-69%30 sherlock/semisynth.sbatch
+#   rsync sherlock:'$SCRATCH/qdann/semisynth_b/' data/semisynth/grid_b/
+# Its real-label part (§R, `qdann.realdistrict`; needs the US source table, NASS area and totals):
+#   sbatch --export=ALL,GRID=real -C CPU_SKU:E5-2640v4 --time=4:00:00 --array=0-19 sherlock/semisynth.sbatch
+#   rsync sherlock:'$SCRATCH/qdann/semisynth_real/' data/semisynth/grid_real/
+#
 #SBATCH --job-name=qdann-semisynth
 #SBATCH --partition=normal,owners
 #SBATCH --cpus-per-task=1
@@ -22,5 +30,10 @@
 set -euo pipefail
 cd "$SLURM_SUBMIT_DIR"
 export OMP_NUM_THREADS=1
-apptainer exec --env PYTHONPATH="$PWD/src" "$HOME/qdann/py.sif" "$HOME/qdann/.venv/bin/python" \
-    -m qdann.semisynth --task "$SLURM_ARRAY_TASK_ID" --out "$SCRATCH/qdann/semisynth_v1"
+OUT_DIR="$SCRATCH/qdann/${OUT:-semisynth_${GRID:-v1}}"
+if [ "${GRID:-v1}" = real ]; then
+    ARGS=(-m qdann.realdistrict --task "$SLURM_ARRAY_TASK_ID" --out "$OUT_DIR")
+else
+    ARGS=(-m qdann.semisynth --grid "${GRID:-v1}" --task "$SLURM_ARRAY_TASK_ID" --out "$OUT_DIR")
+fi
+apptainer exec --env PYTHONPATH="$PWD/src" "$HOME/qdann/py.sif" "$HOME/qdann/.venv/bin/python" "${ARGS[@]}"

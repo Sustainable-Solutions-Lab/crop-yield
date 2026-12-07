@@ -1,0 +1,11 @@
+{
+ "written_utc": "2026-12-07T00:20:13+00:00",
+ "note": "B confirmation lock (research/b_confirmation_prereg.md): sha256 of the plan and code before any score of this run existed",
+ "lock": {
+  "research/b_confirmation_prereg.md": "70d9f5cdfcbcd8ecb3d2272f4340e4f2e2e883cf8fa723c4d1b08691d49d8b98",
+  "research/analyze_b.py": "4396210941c63c47cd13f392ae287da9ca8776489c118c8f07e3c75bc4d97e8a",
+  "src/qdann/semisynth.py": "d4cd23563f909920bc39f95f40355c674f04a1bbac8c3b3e0d438326a651c4fe",
+  "src/qdann/realdistrict.py": "5561025d2eb670fb5814661796348ec2767db68718ca421ba89e53593b469cc0",
+  "sherlock/semisynth.sbatch": "1c6b56ae99706bbd81efb8129949e6ac616bc924ba2507123164977068d29f76"
+ }
+}

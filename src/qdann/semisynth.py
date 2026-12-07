@@ -18,6 +18,7 @@ import dataclasses
 import hashlib
 import json
 import pathlib
+import platform
 import sys
 import time
 
@@ -149,10 +150,16 @@ def world(px: Pixels, family: str, level: float, shrink: float, eta: float, regi
             "label": label, "share": float(numpy.median(shares))}
 
 
-def folds(px: Pixels) -> list[numpy.ndarray]:
-    """§6: kept counties, permuted with seed 0, cut into 5 disjoint folds."""
-    counties = numpy.sort(px.keys.fips.unique())
-    return numpy.array_split(numpy.random.default_rng(0).permutation(counties), N_FOLDS)
+def clusters(px: Pixels) -> pandas.Series:
+    """The fold unit per group: keys.cluster where given (yieldsat: farms, so a farm's fields
+    are held out together), else keys.fips."""
+    return px.keys["cluster"] if "cluster" in px.keys else px.keys.fips
+
+
+def folds(px: Pixels, seed: int = 0) -> list[numpy.ndarray]:
+    """§6: kept counties, permuted with `seed` (0 for grid v1), cut into 5 disjoint folds."""
+    counties = numpy.sort(clusters(px).unique())
+    return numpy.array_split(numpy.random.default_rng(seed).permutation(counties), N_FOLDS)
 
 
 def discriminator_accuracy(model, source: torch.Tensor, target: torch.Tensor, seed: int,
@@ -218,6 +225,7 @@ ARMS = {  # §4: fit keyword arguments beyond the shared recipe
     # source rows reweighted by a density ratio, pixel-trained upper bound, Ferguson-style
     # pseudo-bags (exploratory): all source-only recipes on different rows
     "iw": {}, "pixel": {}, "pseudobag": {},
+    "mlp_q": {},  # B confirmation: quantile loss, dropout 0.1, source-only
 }
 SUBSAMPLE = 50_000  # pixels for the VAE, the IW classifier and the pixel-trained arm
 PSEUDO_K, PSEUDO_N = 5, 2  # pseudo-bags per county-year and pixels per bag (Ferguson et al. 2026: K 5, N 2)
@@ -255,11 +263,17 @@ def within(group: numpy.ndarray, pred: numpy.ndarray, y: numpy.ndarray) -> panda
     })
 
 
-def run(px: Pixels, data: dict, fold: int, seed: int, arms: list[str]) -> tuple[pandas.DataFrame, list[dict]]:
+def run(px: Pixels, data: dict, fold: int, seed: int, arms: list[str],
+        fold_seed: int = 0, rescore: frozenset = frozenset(),
+        batch: int | None = None) -> tuple[pandas.DataFrame, list[dict]]:
     """Every arm on one fold and seed: per-county-year rows for the test counties, and one
-    record per fit (timing, divergence, discriminator accuracy, k0 inputs)."""
-    test_counties = folds(px)[fold]
-    held = px.keys.fips.isin(test_counties).to_numpy()
+    record per fit (timing, divergence, discriminator accuracy, k0 inputs). Arms in `rescore`
+    are also scored as "<arm>@T": the same weights with exact target BN statistics. `batch`
+    defaults to BATCH (yieldsat has fewer source rows than one batch of 256)."""
+    torch.set_num_threads(1)  # train.fit pins this too, but the qdann arm's VAE runs before it
+    BATCH = batch or globals()["BATCH"]  # noqa: N806  (read at call time: tests patch it)
+    test_counties = folds(px, fold_seed)[fold]
+    held = clusters(px).isin(test_counties).to_numpy()
     years = px.keys.year.to_numpy()
     county, label = data["county"], data["label"]
     mean, std = county[~held].mean(0), county[~held].std(0)
@@ -292,7 +306,7 @@ def run(px: Pixels, data: dict, fold: int, seed: int, arms: list[str]) -> tuple[
             if arm == "iw":
                 kw["sample_weights"] = importance_weights(src_x, pix_x, seed)
             elif arm == "pixel":  # truth-labelled training-county pixels: the upper bound
-                pick = rng.choice(numpy.flatnonzero(train_pix), SUBSAMPLE, replace=False)
+                pick = rng.choice(numpy.flatnonzero(train_pix), min(SUBSAMPLE, int(train_pix.sum())), replace=False)
                 x = pix_x[pick]
                 y = torch.tensor((data["y"][pick] - ymean) / ystd, dtype=torch.float32)
             elif arm == "pseudobag":  # county rows plus small bags of their pixels, county label
@@ -302,17 +316,24 @@ def run(px: Pixels, data: dict, fold: int, seed: int, arms: list[str]) -> tuple[
                 bags = (starts[:, None, None] + draw.astype(numpy.int64)).reshape(-1, PSEUDO_N)
                 x = torch.cat([src_x, pix_x[torch.from_numpy(bags)].mean(1)])
                 y = torch.cat([src_y, src_y.repeat_interleave(PSEUDO_K)])
+            elif arm == "mlp_q":  # the shipped recipe, source-only: QDANN's no-DA twin
+                recipe = {"quantile": True, "dropout": train.DROPOUT}
             elif arm == "qdann":
                 recipe = {"quantile": True, "dropout": train.DROPOUT}
-                pick = rng.choice(len(pix_x), SUBSAMPLE, replace=False)
-                vae_epochs = max(1, STEPS // (SUBSAMPLE // BATCH))
+                pick = rng.choice(len(pix_x), min(SUBSAMPLE, len(pix_x)), replace=False)  # realdistrict: 23k rows
+                # the VAE trains at its own batch (vae.fit's 256): `batch` must not shorten it
+                vae_epochs = max(1, STEPS // (SUBSAMPLE // globals()["BATCH"]))
                 keep, kw["sample_weights"] = train.vae_weights(x, pix_x[pick], epochs=vae_epochs,
                                                                seed=seed, crop="maize")
                 x, y, yrs = x[keep], y[keep], yrs[keep]
+            fit_batch = BATCH  # `batch` or the constant, as resolved above
             if arm in ("pixel", "pseudobag", "qdann"):
-                ep = STEPS // (len(x) // BATCH)
+                # realdistrict's state rung: the VAE can leave under a batch (drop_last would
+                # leave none), so the batch shrinks to the rows; never at pixel scale
+                fit_batch = min(BATCH, len(x))
+                ep = STEPS // (len(x) // fit_batch)
             model = train.fit(source_x=x, source_y=y, epochs=ep, seed=seed,
-                              batch_size=BATCH, drop_last=True,
+                              batch_size=fit_batch, drop_last=True,
                               target_x=pix_x if target else None,
                               source_years=yrs if target else None,
                               target_years=pix_years if target else None, **recipe, **kw)
@@ -329,7 +350,8 @@ def run(px: Pixels, data: dict, fold: int, seed: int, arms: list[str]) -> tuple[
             rec["domain_probe_accuracy"] = domain_probe_accuracy(*args)
             if ARMS[arm].get("adversarial"):  # a linear probe is near-blind after per-domain BN
                 rec["discriminator_accuracy"] = discriminator_accuracy(*args)
-            rec["n_train_rows"] = len(x)
+            rec["n_train_rows"], rec["batch"] = len(x), fit_batch
+            rec["train_label_mean"] = float(y.mean())  # standardized: the VAE filter's selection on y
         if arm == "mlp":  # k0 (§4 shrink-fixed): county-row vs pixel prediction variance per year
             with torch.no_grad():
                 cpred = model(scale(county))[0].numpy() * ystd + ymean
@@ -338,6 +360,17 @@ def run(px: Pixels, data: dict, fold: int, seed: int, arms: list[str]) -> tuple[
         fits.append(rec)
         stats = within(px.group[test_pix], pred[test_pix], data["y"][test_pix])
         out.append(stats.assign(arm=arm, fold=fold, seed=seed))
+        if arm in rescore:  # is the shared-BN loss in the weights or in the inference statistics?
+            t0 = time.time()
+            m = copy.deepcopy(model)
+            train.target_statistics(m, pix_x)
+            with torch.no_grad():
+                pred = torch.cat([m(part)[0] for part in torch.split(pix_x, 200_000)]).numpy() * ystd + ymean
+            fits.append({"arm": f"{arm}@T", "fold": fold, "seed": seed, "seconds": round(time.time() - t0, 1),
+                         "train_sd_over_truth_sd": float(pred[train_pix].std() / pix_truth_sd),
+                         "finite": bool(numpy.isfinite(pred).all())})
+            stats = within(px.group[test_pix], pred[test_pix], data["y"][test_pix])
+            out.append(stats.assign(arm=f"{arm}@T", fold=fold, seed=seed))
     rows = pandas.concat(out, ignore_index=True)
     rows = rows.merge(px.keys.reset_index(names="group"), on="group")
     return rows, fits
@@ -393,35 +426,85 @@ def cells() -> list[dict]:
     return out
 
 
-def task(i: int, out: pathlib.Path) -> None:
-    """Task i = (cell, fold) of `cells()` x 5 folds, all seeds and arms; skipped if its json
-    exists, so a resubmitted array reruns only what is missing."""
-    cell, fold = cells()[i // N_FOLDS], i % N_FOLDS
+B_TRUTHS = [("T1", 0.0), ("T2", 0.25), ("T3", 0.0), ("T6", 0.0)]
+B_SEEDS = tuple(range(10, 20))  # fresh: grid v1 used 0-2, the pilot 100-101
+B_FOLD_SEED = 1  # a fresh county partition (grid v1: 0)
+B_ARMS = ["mlp", "mlp_q", "ridge", "adabn", "bnmix", "dann_1", "dann_shared", "dann_shared_perm", "qdann"]
+B_RESCORE = frozenset({"bnmix", "dann_shared", "dann_shared_perm", "qdann"})
+
+
+def b_cells() -> list[dict]:
+    """The B confirmation (research/b_confirmation_prereg.md): shrink 1, η 0; aggregation on
+    T1, T2 (κ 25%), T3, T6, and the positive control on T1-T3 (P1 §3 defines it there only)."""
+    return ([{"set": "b_core", "family": f, "level": lv, "shrink": 1.0, "eta": 0.0, "regime": "aggregation",
+              "arms": B_ARMS} for f, lv in B_TRUTHS]
+            + [{"set": "b_control", "family": f, "level": lv, "shrink": 1.0, "eta": 0.0, "regime": "control",
+                "arms": B_ARMS} for f, lv in B_TRUTHS if f != "T6"])
+
+
+# grid -> (cells, seed blocks per task, fold seed, arms rescored with target BN statistics)
+GRIDS = {"v1": (cells, [SEEDS], 0, frozenset()), "b": (b_cells, [B_SEEDS[:5], B_SEEDS[5:]], B_FOLD_SEED, B_RESCORE)}
+
+
+def task_spec(i: int, grid: str = "v1") -> tuple[dict, int, tuple]:
+    """Task i -> (cell, fold, seeds): cells x folds x seed blocks, seed block fastest."""
+    make, blocks = GRIDS[grid][:2]
+    c, rest = divmod(i, N_FOLDS * len(blocks))
+    fold, b = divmod(rest, len(blocks))
+    return make()[c], fold, tuple(blocks[b])
+
+
+def n_tasks(grid: str = "v1") -> int:
+    make, blocks = GRIDS[grid][:2]
+    return len(make()) * N_FOLDS * len(blocks)
+
+
+def task(i: int, out: pathlib.Path, grid: str = "v1") -> None:
+    """Task i of `task_spec`, every arm; skipped if its json exists, so a resubmitted array
+    reruns only what is missing."""
+    cell, fold, seeds = task_spec(i, grid)
+    fold_seed, rescore = GRIDS[grid][2:]
     stem = out / f"task_{i:04d}"
     if stem.with_suffix(".json").exists():
+        done = json.loads(stem.with_suffix(".json").read_text())
+        if (done.get("grid", "v1"), done["cell"], done["fold"], done.get("seeds", list(SEEDS))) != (
+                grid, json.loads(json.dumps(cell)), fold, list(seeds)):
+            raise SystemExit(f"{stem}.json is another grid's task: wrong --out for --grid {grid}?")
         print(f"task {i} done, skipping", flush=True)
         return
     out.mkdir(parents=True, exist_ok=True)
     px = load()
     all_rows, all_fits = [], []
-    for seed in SEEDS:
+    for seed in seeds:
         data = world(px, cell["family"], cell["level"], cell["shrink"], cell["eta"], cell["regime"], seed)
-        rows, fits = run(px, data, fold, seed, cell["arms"])
+        rows, fits = run(px, data, fold, seed, cell["arms"], fold_seed, rescore)
         tags = {k: cell[k] for k in ("set", "family", "level", "shrink", "eta", "regime")} | {"share": data["share"]}
         all_rows.append(rows.assign(**tags))
         all_fits += [f | tags for f in fits]
         print(f"task {i} seed {seed}: " + str([(f["arm"], f["seconds"]) for f in fits]), flush=True)
     pandas.concat(all_rows).to_parquet(stem.with_suffix(".parquet"))
     stem.with_suffix(".json").write_text(json.dumps(  # written last: the done marker
-        {"task": i, "cell": cell, "fold": fold, "provenance": provenance(), "fits": all_fits},
+        {"task": i, "grid": grid, "cell": cell, "fold": fold, "seeds": list(seeds), "provenance": provenance(), "fits": all_fits},
         indent=1, default=str))
+
+
+LOCK = [pathlib.Path(f) for f in ("research/b_confirmation_prereg.md", "research/analyze_b.py",
+                                   "src/qdann/semisynth.py", "src/qdann/realdistrict.py",
+                                   "sherlock/semisynth.sbatch")]
 
 
 def provenance() -> dict:
     """Git state and the sha256 of every input file."""
     files = [pathlib.Path("data/bags/pixels_maize.parquet"), pathlib.Path("data/bags/bags_maize.parquet"),
-             pathlib.Path("data/source_mpc_maize_2008_2023_l7_2021.parquet")]
+             pathlib.Path("data/source_mpc_maize_2008_2023_l7_2021.parquet"),
+             pathlib.Path("data/models/qdann_maize.pt")]  # T6's truth
     record = tune.provenance()
+    cpu = [ln.split(":", 1)[1].strip() for ln in pathlib.Path("/proc/cpuinfo").read_text().splitlines()
+           if ln.startswith("model name")] if pathlib.Path("/proc/cpuinfo").exists() else ["unknown"]
+    record["host"], record["cpu"] = platform.node(), cpu[0]  # bit-exact reruns need the same CPU type
+    # the B lock (research/b_confirmation_prereg.md): the plan and the code as they ran, so a
+    # later commit of the same files proves they predate the scores
+    record["lock"] = {str(f): hashlib.sha256(f.read_bytes()).hexdigest() for f in LOCK if f.exists()}
     record["inputs"] = {str(f): hashlib.sha256(f.read_bytes()).hexdigest() for f in files}
     return record
 
@@ -432,11 +515,12 @@ def main() -> int:
     parser.add_argument("--task", type=int, help="one (cell, fold) of the full grid; with --out")
     parser.add_argument("--out", type=pathlib.Path)
     parser.add_argument("--n-tasks", action="store_true", help="print the number of grid tasks")
+    parser.add_argument("--grid", choices=sorted(GRIDS), default="v1")
     args = parser.parse_args()
     if args.n_tasks:
-        print(len(cells()) * N_FOLDS)
+        print(n_tasks(args.grid))
     elif args.task is not None:
-        task(args.task, args.out)
+        task(args.task, args.out, args.grid)
     elif args.pilot:
         pilot(args.pilot)
     return 0
