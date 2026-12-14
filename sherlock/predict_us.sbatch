@@ -33,7 +33,12 @@
 #     dep=$(CROP=$crop MODEL=$model LIST=data/us/$crop/counties.txt OFFSET=$o sbatch --parsable \
 #       --export=ALL ${dep:+--dependency=afterany:$dep} \
 #       --array=0-$((n - o > 1000 ? 999 : n - o - 1))%50 sherlock/predict_us.sbatch)
+#     [ -n "$dep" ] || { echo "chunk $o rejected: stop"; break; }
 #   done
+# Pending tasks count against MaxSubmitPU (2000 on normal, `sacctmgr show qos`), so with
+# 3,599 tasks submit two chunks, and the next two (afterany on the second) once the first ends;
+# without the check above a rejected chunk leaves dep empty and the next runs unchained.
+# Large unsplit boxes can take 9-15 h for 10 years: pass --time=24:00:00.
 #
 # Then the anchor step, one task per state, once every chunk has finished with no failure
 # (it refuses a state with a county missing or from another model; resubmit the failed

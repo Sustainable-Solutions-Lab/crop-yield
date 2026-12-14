@@ -159,7 +159,14 @@ class Cells(typing.NamedTuple):
         Engine: the value a 30 m upsample would give, without the upsample."""
         cols, rows = ~self.transform @ (numpy.asarray(lon), numpy.asarray(lat))
         rows, cols = numpy.floor(rows).astype(int), numpy.floor(cols).astype(int)
-        return pandas.DataFrame({name: v[rows, cols] for name, v in self.values.items()})
+        # a pixel off gridMET (the Florida Keys lie south of it) gets NaN weather, so no
+        # prediction of its own and the county fill, instead of an IndexError
+        shape = next(iter(self.values.values())).shape
+        inside = (rows >= 0) & (rows < shape[0]) & (cols >= 0) & (cols < shape[1])
+        r, c = numpy.where(inside, rows, 0), numpy.where(inside, cols, 0)
+        return pandas.DataFrame(
+            {name: numpy.where(inside, v[r, c], numpy.nan) for name, v in self.values.items()}
+        )
 
 
 def gridmet_file(variable: str, year: int) -> pathlib.Path:
@@ -183,7 +190,10 @@ def cell_means(
         with rasterio.open(name) as src:
             # whole cells, plus one of margin, so an edge pixel's cell is always inside
             exact = rasterio.windows.from_bounds(*bounds, transform=src.transform)
-            col, row = math.floor(exact.col_off) - 1, math.floor(exact.row_off) - 1
+            # clipped at 0: rasterio clips a read that starts off the grid but
+            # window_transform does not, which shifted edge counties (Clallam WA)
+            col = max(math.floor(exact.col_off) - 1, 0)
+            row = max(math.floor(exact.row_off) - 1, 0)
             window = rasterio.windows.Window(
                 col,
                 row,
