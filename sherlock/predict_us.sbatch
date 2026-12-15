@@ -48,7 +48,12 @@
 #     --partition=normal,owners --output=logs/us_anchor_${crop}_%A_%a.out --wrap "s=\$(sed -n \
 #     \"\$((SLURM_ARRAY_TASK_ID + 1))p\" data/us/$crop/states.txt); for y in \$(seq 2014 2023); do \
 #     apptainer exec py.sif .venv/bin/python -m qdann.predict --crop $crop --model $model \
-#     --year \$y --anchored-30m --out \$SCRATCH/qdann/us/$crop/\$s || exit 1; done"
+#     --year \$y --anchored-30m --out \$SCRATCH/qdann/us/$crop/\$s || exit 1; done && \
+#     apptainer exec py.sif .venv/bin/python -m qdann.predict --crop $crop --year 2023 \
+#     --decade 2014 --out \$SCRATCH/qdann/us/$crop/\$s"
+# The last call writes <fips>/qdann-decade_<crop>_2014_2023.tif: the mean anchored yield,
+# the quality flag (0 good, 1 field edge or under 3 own years, 2 county value only) and
+# the year counts. It skips, with a warning, a county with a crop year but no anchored map.
 # <state>/anchor_<crop>_<year>.json records which NASS level anchored each county: county,
 # pool (district or statewide combined row), state (#35), or none (no NASS row at all).
 #

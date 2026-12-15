@@ -21,6 +21,10 @@ twenty weather features (`weather.cell_means`); the saved Stage 0 model
                                    times one factor per NASS unit, so the unit's mean is
                                    NASS's yield (#34); band 2 1 = own prediction, 0 = county
                                    fill. No low/high: within-county uncertainty is unmeasured
+  <fips>/qdann-decade_<crop>_<first>_<year>.tif  (--decade FIRST, after --anchored-30m)
+                                   the mean anchored yield over the pixel's crop years, a
+                                   quality flag (0 good, 1 field edge or few years, 2 county
+                                   value only; `decade`), crop years and own-prediction years
   <fips>/predict_<crop>_<year>.json  mean q50 vs NASS, coverage, the county fill, the model's
                                    sha256, and the run's time, memory and bytes. Written last:
                                    a county-year with one is done and is skipped on a rerun
@@ -65,6 +69,11 @@ CHUNK = 100_000
 # a pixel's clear-date floor, lowered from the target's 20 on 2026-11-26 (AMBIGUITIES #28):
 # 15-20 dates agree with Ma et al. nearly as well as 20+, below 12 the fit degrades fast
 MIN_OBSERVATIONS = 15
+# quality flag of the multi-year map (`decade`), set on Iowa 2016/2018 against Ma et al.
+# (data/flag/flag_ma.json, 10 counties): field-edge pixels disagree with Ma more than
+# interior ones in every yield decile; the interval width does not (its sign flips with
+# the cut). A mean of 3+ years has r 0.83 with the 10-year mean (data/years).
+MIN_OWN_YEARS = 3
 
 
 def load(
@@ -552,6 +561,65 @@ def write_anchored_30m(
     logger.info("%d 30 m anchored maps from %d counties", year, len(county))
 
 
+def decade(yields: numpy.ndarray, predicted: numpy.ndarray) -> numpy.ndarray:
+    """Per pixel over years (axis 0; yields NaN off the crop, predicted 1 = own prediction):
+    bands yield_mean (over the pixel's crop years), flag, years_crop, years_own. Flag
+    0 own prediction in MIN_OWN_YEARS+ years and inside a field; 1 a field edge (under 8
+    crop neighbours in most of its crop years) or 1 to MIN_OWN_YEARS-1 own years;
+    2 never its own prediction: the county value, so a pixel EF is the county's.
+    NaN where never crop. ponytail: the county's own boundary counts as a field edge."""
+    crop = numpy.isfinite(yields)
+    pad = numpy.pad(crop, ((0, 0), (1, 1), (1, 1)))
+    h, w = crop.shape[1:]
+    neighbours = sum(pad[:, 1 + i:1 + i + h, 1 + j:1 + j + w].astype(int)
+                     for i in (-1, 0, 1) for j in (-1, 0, 1) if i or j)
+    years = crop.sum(0)
+    own = (crop & (predicted == 1)).sum(0)
+    edge = 2 * (crop & (neighbours < 8)).sum(0) > years
+    flag = numpy.where(own == 0, 2, numpy.where(edge | (own < MIN_OWN_YEARS), 1, 0))
+    with numpy.errstate(invalid="ignore", divide="ignore"):
+        mean = numpy.where(crop, yields, 0).sum(0) / years
+    bands = numpy.stack([mean, flag, years, own]).astype("float32")
+    bands[:, years == 0] = numpy.nan
+    return bands
+
+
+def had_crop(out: pathlib.Path, fips: str, crop: str, year: int) -> bool:
+    path = county_json(out, fips, crop, year)
+    return path.exists() and json.loads(path.read_text())["crop_pixels"] > 0
+
+
+def write_decade(out: pathlib.Path, crop: str, first: int, last: int) -> None:
+    """Per county with --anchored-30m maps in first..last:
+    `<fips>/qdann-decade_<crop>_<first>_<last>.tif`, the bands of `decade`."""
+    for county in sorted(p for p in out.iterdir() if p.is_dir()):
+        paths = {y: county / f"qdann-anchored_{crop}_{y}.tif" for y in range(first, last + 1)}
+        found = {y: p for y, p in paths.items() if p.exists()}
+        if not found:
+            continue
+        # a county-year with crop pixels but no anchored map is a failed step, not a fallow
+        # year: skip the county rather than average a gap in
+        if lost := [y for y in paths if y not in found and had_crop(out, county.name, crop, y)]:
+            logger.warning("%s: crop but no anchored map in %s, no decade map", county.name, lost)
+            continue
+        stacks, profile = [], None
+        for p in found.values():
+            with rasterio.open(p) as src:
+                stacks.append(src.read())
+                assert profile is None or (src.transform, src.shape) == profile, p
+                profile, crs = (src.transform, src.shape), src.crs
+        yields, predicted = numpy.stack(stacks).transpose(1, 0, 2, 3)
+        bands = decade(yields, predicted)
+        with rasterio.open(
+            county / f"qdann-decade_{crop}_{first}_{last}.tif", "w", driver="COG",
+            width=profile[1][1], height=profile[1][0], count=len(bands), dtype="float32",
+            crs=crs, transform=profile[0], nodata=numpy.nan, compress="deflate",
+        ) as dst:
+            dst.write(bands)
+            dst.descriptions = ("yield_mean", "flag", "years_crop", "years_own")
+    logger.info("%d-%d decade maps under %s", first, last, out)
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     parser = argparse.ArgumentParser(description=__doc__)
@@ -580,8 +648,15 @@ def main() -> int:
         "--labels", type=pathlib.Path,
         help="NASS labels for the json's nass_yield; default data/nass_<crop>.parquet",
     )
+    parser.add_argument(
+        "--decade", type=int, metavar="FIRST",
+        help="from the anchored maps of FIRST..--year: per county the mean and quality flag",
+    )
     args = parser.parse_args()
 
+    if args.decade:
+        write_decade(args.out, args.crop, args.decade, args.year)
+        return 0
     model, saved = load(args.crop, args.model)
     assert len({f[:2] for f in args.county}) <= 1, "one state per run"
     todo = [f for f in args.county if not done_by(args.out, f, args.crop, args.year, saved["sha256"])]

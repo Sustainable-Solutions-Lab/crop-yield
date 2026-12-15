@@ -289,3 +289,46 @@ def test_a_county_year_is_redone_when_its_json_names_another_model(tmp_path):
     assert predict.done_by(tmp_path, "19169", "maize", 2018, "old")
     assert not predict.done_by(tmp_path, "19169", "maize", 2018, "new")
     assert not predict.done_by(tmp_path, "19155", "maize", 2018, "old")
+
+
+def test_decade_flags_edges_few_years_and_county_fill():
+    nan = numpy.nan
+    # 3 years of a 3 x 4 county; column 3 is crop only in year 0
+    yields = numpy.full((3, 3, 4), 10.0)
+    yields[1:, :, 3] = nan
+    yields[2, 0, 0] = nan                       # (0,0) crop in 2 of 3 years
+    predicted = numpy.ones((3, 3, 4))
+    predicted[:, 2, 2] = 0                      # (2,2) always the county fill
+    yields[0, 1, 1] = 13.0
+    mean, flag, years, own = predict.decade(yields, predicted)
+    assert mean[1, 1] == pytest.approx(11.0) and years[0, 0] == 2 and own[2, 2] == 0
+    assert flag[2, 2] == 2                      # never its own prediction
+    assert flag[0, 0] == 1                      # 2 own years < MIN_OWN_YEARS
+    # (1,1): 8 crop neighbours in years 0-1, 7 in year 2 ((0,0) off): interior, 3 own years
+    assert flag[1, 1] == 0
+    # (1,2) touches column 3: 8 neighbours in year 0, 5 in years 1-2: an edge in most years
+    assert flag[1, 2] == 1
+    interior = numpy.full((3, 5, 5), 10.0)
+    _, f, _, _ = predict.decade(interior, numpy.ones_like(interior))
+    assert f[2, 2] == 0 and f[0, 0] == 1 and f[0, 2] == 1   # centre good, border is edge
+    off = numpy.full((3, 2, 2), nan)
+    assert numpy.isnan(predict.decade(off, numpy.zeros_like(off))).all()
+
+
+def test_decade_maps_skip_a_county_with_a_lost_year(tmp_path):
+    import json
+
+    pixels = mpc.Pixels(_grid(-93.62, 42.03, 3), numpy.ones((3, 3), bool), numpy.array([]),
+                        numpy.empty((0, 0), numpy.float32), numpy.empty((0, 0), numpy.float32))
+    for fips, years in (("19001", (2014, 2015, 2016)), ("19003", (2014, 2016))):
+        for y in years:
+            predict.write_cog(numpy.stack([numpy.full(9, 10.0 + y - 2014), numpy.ones(9)]), pixels,
+                              tmp_path / fips / f"qdann-anchored_maize_{y}.tif", ("a", "p"))
+        for y in (2014, 2015, 2016):
+            predict.county_json(tmp_path, fips, "maize", y).write_text(json.dumps({"crop_pixels": 9}))
+    predict.write_decade(tmp_path, "maize", 2014, 2016)
+    import rasterio
+    with rasterio.open(tmp_path / "19001" / "qdann-decade_maize_2014_2016.tif") as src:
+        bands = src.read()
+    assert bands[0, 1, 1] == pytest.approx(11.0) and bands[1, 1, 1] == 0 and bands[2, 1, 1] == 3
+    assert not (tmp_path / "19003" / "qdann-decade_maize_2014_2016.tif").exists()
