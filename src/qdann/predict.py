@@ -561,25 +561,32 @@ def write_anchored_30m(
     logger.info("%d 30 m anchored maps from %d counties", year, len(county))
 
 
-def decade(yields: numpy.ndarray, predicted: numpy.ndarray) -> numpy.ndarray:
-    """Per pixel over years (axis 0; yields NaN off the crop, predicted 1 = own prediction):
-    bands yield_mean (over the pixel's crop years), flag, years_crop, years_own. Flag
-    0 own prediction in MIN_OWN_YEARS+ years and inside a field; 1 a field edge (under 8
-    crop neighbours in most of its crop years) or 1 to MIN_OWN_YEARS-1 own years;
-    2 never its own prediction: the county value, so a pixel EF is the county's.
-    NaN where never crop. ponytail: the county's own boundary counts as a field edge."""
-    crop = numpy.isfinite(yields)
-    pad = numpy.pad(crop, ((0, 0), (1, 1), (1, 1)))
-    h, w = crop.shape[1:]
-    neighbours = sum(pad[:, 1 + i:1 + i + h, 1 + j:1 + j + w].astype(int)
-                     for i in (-1, 0, 1) for j in (-1, 0, 1) if i or j)
-    years = crop.sum(0)
-    own = (crop & (predicted == 1)).sum(0)
-    edge = 2 * (crop & (neighbours < 8)).sum(0) > years
-    flag = numpy.where(own == 0, 2, numpy.where(edge | (own < MIN_OWN_YEARS), 1, 0))
+def decade(layers) -> numpy.ndarray:
+    """Per pixel over years, from (yield, predicted) pairs on one grid, one pair per year
+    (yield NaN off the crop, predicted 1 = own prediction): bands yield_mean (over the
+    pixel's crop years), flag, years_crop, years_own. Flag 0 own prediction in
+    MIN_OWN_YEARS+ years and inside a field; 1 a field edge (under 8 crop neighbours in a
+    strict majority of its crop years) or 1 to MIN_OWN_YEARS-1 own years; 2 never its own
+    prediction: the county value, so a pixel EF is the county's. NaN where never crop.
+    Years are summed one at a time, so memory is a few per-year arrays.
+    ponytail: the county's own boundary counts as a field edge."""
+    total = years = own = edge = None
+    for yields, predicted in layers:
+        crop = numpy.isfinite(yields)
+        if total is None:
+            total = numpy.zeros(crop.shape)
+            years, own, edge = (numpy.zeros(crop.shape, numpy.uint8) for _ in range(3))
+        pad = numpy.pad(crop, 1)
+        h, w = crop.shape
+        neighbours = sum(pad[1 + i:1 + i + h, 1 + j:1 + j + w].astype(numpy.uint8)
+                         for i in (-1, 0, 1) for j in (-1, 0, 1) if i or j)
+        total += numpy.where(crop, yields, 0)
+        years += crop
+        own += crop & (predicted == 1)
+        edge += crop & (neighbours < 8)
+    flag = numpy.where(own == 0, 2, numpy.where((2 * edge > years) | (own < MIN_OWN_YEARS), 1, 0))
     with numpy.errstate(invalid="ignore", divide="ignore"):
-        mean = numpy.where(crop, yields, 0).sum(0) / years
-    bands = numpy.stack([mean, flag, years, own]).astype("float32")
+        bands = numpy.stack([total / years, flag, years, own]).astype("float32")
     bands[:, years == 0] = numpy.nan
     return bands
 
@@ -591,31 +598,49 @@ def had_crop(out: pathlib.Path, fips: str, crop: str, year: int) -> bool:
 
 def write_decade(out: pathlib.Path, crop: str, first: int, last: int) -> None:
     """Per county with --anchored-30m maps in first..last:
-    `<fips>/qdann-decade_<crop>_<first>_<last>.tif`, the bands of `decade`."""
+    `<fips>/qdann-decade_<crop>_<first>_<last>.tif`, the bands of `decade`. Each year's
+    grid is cut to that year's crop pixels (`mpc.shrink`), so the years are pasted into
+    the window holding all of them."""
     for county in sorted(p for p in out.iterdir() if p.is_dir()):
         paths = {y: county / f"qdann-anchored_{crop}_{y}.tif" for y in range(first, last + 1)}
-        found = {y: p for y, p in paths.items() if p.exists()}
+        found = [p for p in paths.values() if p.exists()]
         if not found:
             continue
         # a county-year with crop pixels but no anchored map is a failed step, not a fallow
         # year: skip the county rather than average a gap in
-        if lost := [y for y in paths if y not in found and had_crop(out, county.name, crop, y)]:
+        if lost := [y for y, p in paths.items() if not p.exists() and had_crop(out, county.name, crop, y)]:
             logger.warning("%s: crop but no anchored map in %s, no decade map", county.name, lost)
             continue
-        stacks, profile = [], None
-        for p in found.values():
+        grids = []
+        for p in found:
             with rasterio.open(p) as src:
-                stacks.append(src.read())
-                assert profile is None or (src.transform, src.shape) == profile, p
-                profile, crs = (src.transform, src.shape), src.crs
-        yields, predicted = numpy.stack(stacks).transpose(1, 0, 2, 3)
-        bands = decade(yields, predicted)
+                grids.append((src.crs, src.transform, src.shape))
+        crs, ref, _ = grids[0]
+        offsets = []
+        for c, t, (h, w) in grids:
+            col, row = (t.c - ref.c) / ref.a, (t.f - ref.f) / ref.e
+            assert c == crs and t[:2] + t[3:5] == ref[:2] + ref[3:5], county
+            assert abs(col - round(col)) < 1e-6 and abs(row - round(row)) < 1e-6, (county, t, ref)
+            offsets.append((round(row), round(col), h, w))
+        r0, c0 = min(o[0] for o in offsets), min(o[1] for o in offsets)
+        height = max(o[0] + o[2] for o in offsets) - r0
+        width = max(o[1] + o[3] for o in offsets) - c0
+
+        def layers():
+            for p, (r, c, h, w) in zip(found, offsets):
+                with rasterio.open(p) as src:
+                    yields, predicted = src.read()
+                yy, pp = numpy.full((2, height, width), numpy.nan, "float32")
+                yy[r - r0:r - r0 + h, c - c0:c - c0 + w] = yields
+                pp[r - r0:r - r0 + h, c - c0:c - c0 + w] = predicted
+                yield yy, pp
+
         with rasterio.open(
             county / f"qdann-decade_{crop}_{first}_{last}.tif", "w", driver="COG",
-            width=profile[1][1], height=profile[1][0], count=len(bands), dtype="float32",
-            crs=crs, transform=profile[0], nodata=numpy.nan, compress="deflate",
+            width=width, height=height, count=4, dtype="float32", crs=crs,
+            transform=ref * Affine.translation(c0, r0), nodata=numpy.nan, compress="deflate",
         ) as dst:
-            dst.write(bands)
+            dst.write(decade(layers()))
             dst.descriptions = ("yield_mean", "flag", "years_crop", "years_own")
     logger.info("%d-%d decade maps under %s", first, last, out)
 
