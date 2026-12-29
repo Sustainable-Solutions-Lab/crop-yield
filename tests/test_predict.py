@@ -197,6 +197,10 @@ def test_frames_from_disk_keep_pooled_counties_and_refuse_stale_or_partial_sets(
 
     # 30 m anchored: NASS yield 1000 / 100 = 10 over a filled mean of 14; band 2 marks the fill
     del state["19003"]
+    # no maize record names 19087: its district comes from the census table
+    del districts["19087"]
+    stats.attrs["districts"] = districts
+    stats.to_parquet(tmp_path / "nass_totals_maize_19.parquet")
     predict.write_anchored_30m(tmp_path, "maize", 2018, "m")
     import rasterio
     with rasterio.open(tmp_path / "19169" / "qdann-anchored_maize_2018.tif") as src:
@@ -206,7 +210,9 @@ def test_frames_from_disk_keep_pooled_counties_and_refuse_stale_or_partial_sets(
     numpy.testing.assert_array_equal(bands[1], [1.0, 1.0, 0.0, 1.0])
     assert not (tmp_path / "19199" / "qdann-anchored_maize_2018.tif").exists()
     tiers = json.loads((tmp_path / "anchor_maize_2018.json").read_text())
-    assert tiers == {"19087": "pool", "19155": "county", "19169": "county"}
+    assert {f: t["tier"] for f, t in tiers.items()} == {"19087": "pool", "19155": "county", "19169": "county"}
+    # NASS / filled mean: 11 / 11, 8 / 9, 10 / 14
+    numpy.testing.assert_allclose([tiers[f]["factor"] for f in sorted(tiers)], [1.0, 8 / 9, 10 / 14])
     # the empty county's json still has to name the loaded model
     predict.write_json(tmp_path, "19199", "maize", 2018, {"model_sha256": "old", "crop_pixels": 0})
     with pytest.raises(SystemExit, match="19199 predicted by another model"):
@@ -244,7 +250,7 @@ def test_anchoring_gives_each_nass_unit_its_yield_and_a_pool_one_shared_factor()
     )
     out, tiers = predict.anchor(county, stats, {"19087": "19-90", "19011": "19-90", "19001": "19-10"})
     numpy.testing.assert_allclose(out["19169"], [10.0, 14.0])
-    assert tiers == {"19169": "county", "19087": "pool", "19011": "pool"}
+    assert {f: t["tier"] for f, t in tiers.items()} == {"19169": "county", "19087": "pool", "19011": "pool"}
     # pool mean 10 against NASS 10: one factor (1.0), so 19087 stays below 19011
     numpy.testing.assert_allclose(out["19087"], [8.0])
     numpy.testing.assert_allclose(out["19011"], [12.0, 12.0, 8.0])
@@ -274,11 +280,12 @@ def test_a_county_in_no_unit_takes_the_state_factor():
     numpy.testing.assert_allclose(out["19169"], [10.0, 14.0])
     numpy.testing.assert_allclose(out["19001"], [6.0])
     numpy.testing.assert_allclose(out["19003"], [numpy.nan, 6.0])
-    assert tiers == {"19169": "county", "19001": "state", "19003": "state"}
+    assert {f: t["tier"] for f, t in tiers.items()} == {"19169": "county", "19001": "state", "19003": "state"}
     # a state with no county units at all: the state factor everywhere
     out, tiers = predict.anchor(county, stats.iloc[:0], {}, state * [1, 1, 1, 2])
     numpy.testing.assert_allclose(out["19169"], [20.0, 28.0])
-    assert set(tiers.values()) == {"state"}
+    assert {t["tier"] for t in tiers.values()} == {"state"}
+    assert {t["factor"] for t in tiers.values()} == {2.0}
     # no state row either: left out, as before
     assert predict.anchor(county, stats.iloc[:0], {})[0] == {}
 

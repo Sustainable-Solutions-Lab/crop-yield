@@ -13,6 +13,7 @@ wheels/
 data/
 *.parquet
 *.csv
+!src/qdann/nass_districts.csv
 *.pt
 
 # Papers are referenced by DOI, never vendored (Elsevier copyright)

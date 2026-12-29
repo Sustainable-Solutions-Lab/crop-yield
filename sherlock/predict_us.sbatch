@@ -54,7 +54,7 @@
 # The last call writes <fips>/qdann-decade_<crop>_2014_2023.tif: the mean anchored yield,
 # the quality flag (0 good, 1 field edge or under 3 own years, 2 county value only) and
 # the year counts. It skips, with a warning, a county with a crop year but no anchored map.
-# <state>/anchor_<crop>_<year>.json records which NASS level anchored each county: county,
+# <state>/anchor_<crop>_<year>.json gives each county's factor and the NASS level behind it: county,
 # pool (district or statewide combined row), state (#35), or none (no NASS row at all).
 #
 #SBATCH --job-name=qdann-us

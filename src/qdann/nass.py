@@ -120,6 +120,16 @@ def get_asd(row: dict[str, str]) -> str | None:
     return f"{int(row['state_fips_code']):02d}-{int(asd_code):02d}"
 
 
+def census_districts() -> dict[str, str]:
+    """Every county's district ("<state>-<asd_code>"), for the counties no crop record names:
+    from the 2017 Census of Agriculture's county records (Quick Stats, FARM OPERATIONS -
+    NUMBER OF OPERATIONS, domain TOTAL, pulled 2026-12-28). The independent cities and the
+    few counties without farms are absent."""
+    path = pathlib.Path(__file__).with_name("nass_districts.csv")
+    with path.open(newline="") as f:
+        return {row["fips"]: row["asd"] for row in csv.DictReader(f)}
+
+
 def kept(row: dict[str, str], unit_desc: str, crop: str) -> bool:
     """A published record of the crop's class and use, in `unit_desc`."""
     return (
