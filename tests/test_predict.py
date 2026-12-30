@@ -219,6 +219,25 @@ def test_frames_from_disk_keep_pooled_counties_and_refuse_stale_or_partial_sets(
         predict.write_anchored_30m(tmp_path, "maize", 2018, "m")
 
 
+def test_an_implausible_pixel_takes_the_county_fill_and_leaves_the_factor_alone(tmp_path, monkeypatch):
+    import rasterio
+    ames = _pixels(-93.62, 42.03, 2)
+    # 0 and 20 are kept; -851 and 20.5 become the fill (8): mean (20 + 0 + 8 + 8) / 4 = 9
+    _write_county(tmp_path, "19169", ames, numpy.array([20.0, 0.0, -851.0, 20.5]), [8.0, 7.0, 9.0], "m")
+    stats = pandas.DataFrame([["19169", "19-50", 2018, 100.0, 1800.0]],
+                             columns=["fips", "asd", "year", "area_ha", "production_t"])
+    stats.attrs["districts"] = {"19169": "19-50"}
+    stats.to_parquet(tmp_path / "nass_totals_maize_19.parquet")
+    pandas.DataFrame([["19", 2018, 100.0, 1800.0]], columns=["state", "year", "area_ha", "production_t"]
+                     ).to_parquet(tmp_path / "nass_state_totals_maize_19.parquet")
+    monkeypatch.setattr(predict.mpc, "state_counties", lambda s: {"19169": None})
+    predict.write_anchored_30m(tmp_path, "maize", 2018, "m")
+    with rasterio.open(tmp_path / "19169" / "qdann-anchored_maize_2018.tif") as src:
+        yields, predicted = src.read()[:, ames.crop]
+    numpy.testing.assert_allclose(yields, [40.0, 0.0, 16.0, 16.0])  # NASS 18 over 9
+    numpy.testing.assert_array_equal(predicted, [1.0, 1.0, 0.0, 0.0])
+
+
 def test_a_county_without_the_crop_gets_only_a_json(tmp_path, monkeypatch):
     import json
 

@@ -69,6 +69,9 @@ CHUNK = 100_000
 # a pixel's clear-date floor, lowered from the target's 20 on 2026-11-26 (AMBIGUITIES #28):
 # 15-20 dates agree with Ma et al. nearly as well as 20+, below 12 the fit degrades fast
 MIN_OBSERVATIONS = 15
+# a raw 30 m yield outside this range (t/ha) is a failed extrapolation, not a prediction, and
+# takes the county fill (AMBIGUITIES #37): 0.002% of US maize 2014-2023, down to -851
+PLAUSIBLE_T_HA = (0, 20)
 # quality flag of the multi-year map (`decade`), set on Iowa 2016/2018 against Ma et al.
 # (data/flag/flag_ma.json, 10 counties): field-edge pixels disagree with Ma more than
 # interior ones in every yield decile; the interval width does not (its sign flips with
@@ -543,11 +546,22 @@ def write_anchored_30m(
 ) -> None:
     """Per county `<fips>/qdann-anchored_<crop>_<year>.tif`: band 1 the anchored yield
     (t/ha), band 2 1 where the pixel has its own prediction and 0 where it took the county
-    fill. No low/high bands: anchoring removes the county-level error the margin was
-    calibrated for, and what is left within the county is unmeasured (#34)."""
+    fill: no fit, or a raw yield outside PLAUSIBLE_T_HA (#37). No low/high bands: anchoring
+    removes the county-level error the margin was calibrated for, and what is left within
+    the county is unmeasured (#34)."""
     county, stats, districts = load_year(out, crop, year, model_sha256, allow_partial)
     # a county no record of the crop names still pools with its district (#35)
     districts = nass.census_districts() | districts
+    own = {}
+    for fips, (pixels, _, *bounds) in county.items():
+        with rasterio.open(out / fips / f"qdann_{crop}_{year}.tif") as src:
+            raw = src.read(1)[pixels.crop].astype(float)
+        # NaN (no fit) fails both comparisons
+        own[fips] = (raw >= PLAUSIBLE_T_HA[0]) & (raw <= PLAUSIBLE_T_HA[1])
+        if dropped := int((numpy.isfinite(raw) & ~own[fips]).sum()):
+            logger.info("%d %s: %d of %d pixels implausible, county fill", year, fips, dropped, raw.size)
+        fill = json.loads(county_json(out, fips, crop, year).read_text())["fill"][0]
+        county[fips] = (pixels, numpy.where(own[fips], raw, fill), *bounds)
     states = nass_state_totals(out, crop, next(iter(county))[:2]) if county else None
     rows = states[states["year"] == year] if states is not None else []
     maps, tiers = anchor(county, stats, districts, rows.iloc[0] if len(rows) else None)
@@ -556,9 +570,7 @@ def write_anchored_30m(
     (out / f"anchor_{crop}_{year}.json").write_text(json.dumps(dict(sorted(tiers.items())), indent=1))
     for fips, anchored in maps.items():
         pixels = county[fips][0]
-        with rasterio.open(out / fips / f"qdann_{crop}_{year}.tif") as src:
-            predicted = numpy.isfinite(src.read(1)[pixels.crop]).astype(float)
-        write_cog(numpy.stack([anchored, predicted]), pixels,
+        write_cog(numpy.stack([anchored, own[fips].astype(float)]), pixels,
                   out / fips / f"qdann-anchored_{crop}_{year}.tif", ("yield_anchored", "predicted"))
     if left := sorted(set(county) - set(maps)):
         logger.warning("%d: no NASS unit for %s, no anchored map", year, " ".join(left))
