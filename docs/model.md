@@ -1,14 +1,14 @@
 # The model and the data
 
-This file tells how the model works, which data it uses, and what it gives. It ends with the
-next steps. `docs/departures.md` gives each departure from Ma et al. (2024) and each assumption.
+This file tells how the released US maize model works, which data it uses, and what it gives. It
+ends with the next steps. `docs/departures.md` gives each departure from Ma et al. (2024) and each assumption.
 A number such as "#24" is an entry in `.claude/AMBIGUITIES.md`, which gives the full reason and
 the measurements.
 
 ## The idea
 
 NASS gives one maize yield for each county and year. We want a yield for each 30 m crop
-pixel. In Iowa, no pixel yields are available for training.
+pixel. We have no pixel yields for training.
 
 Ma et al. use a "scale transfer". A network learns the relation between features and yield
 from county means. Then the same network takes the features of one pixel and gives the yield
@@ -31,8 +31,9 @@ The training data are all US public domain data. For gridMET, the author has wai
 Ma et al. has the licence CC-BY-NC-SA. We use it only for comparison, so the outputs do not
 get its licence. SCYM is a second comparison, with a lower priority than Ma's map.
 
-The Iowa source table has one row for each county-year with a NASS label: 1,526 rows for 99
-counties from 2008 to 2023. NASS suppresses the other 58 county-years.
+The source table has one row for each county-year with a NASS label: 23,138 rows for 1,963
+counties in 41 states, from 2008 to 2023. County-years with less than 1,000 acres of maize are not
+in the training (#36), because their labels and their features are noisy. There are 1,238 of these.
 
 ## The pipeline
 
@@ -44,7 +45,7 @@ gridMET (Earth Engine) → county monthly means → 20 weather ────┘
 Landsat + CDL → series of each maize pixel → Eq. 2 ──┐                    ▼
 gridMET netCDF → cell that holds the pixel ──────────┴→ 27 features → predict → 30 m maps
                                                                           │
-                                               NASS totals → 5′ frames and anchored maps
+                              NASS totals → maps scaled to NASS → 2014–2023 average
 ```
 
 | Step | Module | What it does |
@@ -54,7 +55,7 @@ gridMET netCDF → cell that holds the pixel ──────────┴�
 | Source table | `weather.join` | It joins the labels, the harmonics and the weather. |
 | Training | `tune` | It chooses the settings, scores the model and saves it. |
 | Prediction | `predict` | It reads each maize pixel, makes its 27 features and applies the model. |
-| Aggregation | `predict`, `export` | It puts the pixels on the lab's 5′ frame and anchors them to NASS. |
+| Scaling | `predict` | It scales the pixels of each year to NASS, and it averages the years. |
 
 ## The features
 
@@ -145,22 +146,31 @@ Their losses are added to the q50 loss.
 then scores the model on 5 outer folds. Each fold holds out 20% of the counties, with all their
 years. Held-out counties never go into the training, the scalers or the choice of settings.
 
-The shipped model trains on all 1,526 rows three times, with the seeds 0, 1 and 2. At
+| Score against NASS, before scaling | Held-out counties | Held-out years |
+|---|---|---|
+| R², all county-years | 0.84 | 0.67 |
+| R² within each state and year | 0.60 | 0.19 |
+
+The second row shows how well the model ranks the counties of one state in one year. It is weak for
+a year that the model did not see. The released maps get their county level from NASS, so these
+scores are for the model alone.
+
+The released model trains on all 23,138 rows three times, with the seeds 0, 1 and 2. At
 prediction, it averages the three heads for each output. The file is
-`data/models/qdann_maize.pt`. It is not in git. Download it from the
-[v1.0.0 release](https://github.com/Sustainable-Solutions-Lab/crop-yield/releases/tag/v1.0.0).
+`qdann_maize_us_2008_2023_l7_2021.pt`. It is not in git. Download it from the
+[v1.1.0 release](https://github.com/Sustainable-Solutions-Lab/crop-yield/releases/tag/v1.1.0).
 
 ## The interval
 
-The raw q10 and q90 cover the true county yield in only about 56% of the held-out cases, not
-80%. A conformal step corrects this. On half of the held-out counties, the code finds the
+The raw q10 and q90 cover the true county yield in about 75% of the held-out cases, not 80%. A conformal step corrects this. On half of the held-out counties, the code finds the
 margin that makes the interval cover 80% of the county yields. It then does a check of the
-coverage on the other half. The shipped margin is 0.28 t/ha on each side, and the coverage is
-83%.
+coverage on the other half. The margin is 0.13 t/ha on each side, and the coverage is 80%. These
+numbers are for single heads, not for the mean of the three seeds.
 
 The interval of a pixel is [min(q10, q50) − margin, max(q90, q50) + margin]. The margin is
 calibrated on county means. A pixel has a larger error than a county mean, so at a pixel the
-interval is a lower bound on the uncertainty, not an 80% interval.
+interval is a lower bound on the uncertainty, not an 80% interval. The released maps have no
+interval: the uncertainty within a county is not quantified (#34).
 
 ## Prediction
 
@@ -171,10 +181,31 @@ interval is a lower bound on the uncertainty, not an 80% interval.
 5. A pixel with fewer than 15 clear dates gets the "county fill". The fill is the prediction
    for the mean series of the county.
 
-The raw map is these predictions. The anchored map multiplies each pixel by one factor for each
-NASS unit. The factor makes the mean pixel yield of the unit equal to the NASS yield. Thus the
-county levels come from NASS, and the model gives only the pattern in each county. Where NASS
-withholds some counties and gives one total for the group, the group shares one factor.
+The raw map is these predictions. Two more steps make the released map.
+
+**Scaling to NASS (#34, #35).** For each year, the code multiplies each pixel by one factor. The
+factor makes the mean pixel yield of a NASS unit equal to the NASS yield. Thus the county levels
+come from NASS, and the model gives only the pattern in each county. Before this step, a raw yield
+below 0 or above 20 t/ha takes the county fill (#37). The unit is the first of these that NASS
+publishes:
+
+| Unit | Share of the maize pixels, all years |
+|---|---|
+| The county | 87% |
+| A group of counties: NASS withholds some counties and gives one total for the group | 12% |
+| The state | 1% |
+
+In a group or a state, the counties share one factor, so the differences between them come from the
+model.
+
+**The average.** For each pixel, the code averages the scaled yields of the years from 2014 to 2023
+in which the pixel grew maize. It also makes a quality flag:
+
+| Flag | Meaning |
+|---|---|
+| 0 | Good: 3 or more years with an own prediction, and inside a field |
+| 1 | At a field edge in most of its maize years, or only 1 or 2 years with an own prediction |
+| 2 | No own prediction in any year. The pixel holds the county value. |
 
 ## The parts of the paper that are off
 
@@ -188,46 +219,33 @@ The paper uses two more parts to help the transfer from counties to pixels.
   It removes the county rows that it cannot reconstruct. Each row that stays gets the weight
   1 ÷ reconstruction error in the yield loss.
 
-These parts did not help in our tests. Against the map of Ma et al., the full model had a
-within-county r of 0.77, and the model without them had 0.80 (#27). The full model also lost
+These parts did not help in our tests, which were on Iowa only. Against the map of Ma et al., the
+full model had a within-county r of 0.77, and the model without them had 0.80 (#27). The full model also lost
 accuracy on years that it did not see. Ma et al. found that each part adds accuracy (their
 Fig. 16), but we did not reproduce that result. `.claude/FUTURE.md` gives a possible reason:
 the change from county to pixel is an aggregation, not the covariate shift that DANN assumes.
 
 ## The outputs
 
-The per-year files are on the lab's global 5′ frame (2160 × 4320, EPSG:4326, float32). Use
-`griddedlm.io.read_grid` to read them. All cells outside Iowa are zero.
+The [v1.1.0 release](https://github.com/Sustainable-Solutions-Lab/crop-yield/releases/tag/v1.1.0)
+has one map for each county, `<state>/<fips>/qdann-decade_maize_2014_2023.tif`, for 41 states and
+3,023 counties. It has four bands: the average yield in t/ha, the quality flag, the number of maize
+years, and the number of years with an own prediction. The value is NaN on a pixel that did not grow
+maize. The README lists the other files of the release.
 
-| File | Units | Contents |
-|---|---|---|
-| `qdann-anchored_<year>_P_MAIZ.tif` | t | **Use this file.** The NASS production of each county, put on its pixels in proportion to the predicted yield. It sums to NASS for each county and for each NASS group of withheld counties. |
-| `qdann-raw_<year>_P_MAIZ.tif` | t | Harvested area × predicted yield, with no anchor to NASS. Use it only for comparison. |
-| `qdann_<year>_H_MAIZ.tif` | ha | The NASS harvested area of each county, put on the CDL maize pixels of that year |
-| `qdann_<year>_cov_MAIZ.tif` | 0 to 1 | The fraction of the CDL maize pixels in the cell that have NASS statistics. It does not show the quality of the prediction. |
-| `qdann_<year>_Ylo_MAIZ.tif`, `qdann_<year>_Yhi_MAIZ.tif` | t/ha | The mean low and high yield of the pixels in the cell, on the level of the raw model. A lower bound on the uncertainty. |
-
-There are also outputs for each county-year, in the folder `<fips>/`:
+`predict` also writes these files for each county-year. They are not on the release:
 
 | File | Contents |
 |---|---|
-| `qdann_maize_<year>.tif` | 30 m, bands q50, lo and hi, in t/ha. NaN for a pixel under the 15-date floor. |
-| `qdann-anchored_maize_<year>.tif` | 30 m. Band 1 is the anchored yield in t/ha. Band 2 is 1 for an own prediction and 0 for the county fill. No low and high bands. |
+| `qdann_maize_<year>.tif` | The raw map. 30 m, bands q50, lo and hi, in t/ha. NaN for a pixel under the 15-date floor. |
+| `qdann-anchored_maize_<year>.tif` | The map scaled to NASS. 30 m. Band 1 is the yield in t/ha. Band 2 is 1 for an own prediction and 0 for the county fill. |
 | `predict_maize_<year>.json` | The mean prediction against NASS, the predicted share, the model sha256 and the run statistics |
 | `features_maize_<year>.npz` | The 27 features of each pixel, so that other weights can run without a new read |
 
-The county table `qdann_yields_maize_v1.parquet` has 99 counties × 16 years in the format of
-jdLUC (`yield_kg_per_ha`, `yield_tier`). Each value is the mean predicted yield over the maize
-pixels of the county. **jdLUC must use NASS where NASS gives a value.** Use QDANN only for the
-county-years that NASS withholds.
-
 ## Next steps
 
-Ale set this order on 2026-11-28.
-
-1. **Close v1.** The licence is provisional (2026-12-01): MIT for the code, CC BY 4.0 for the
-   data products. The PI must confirm it. Ale must choose the citation and the timeline. Ale must also
-   decide if v1 ships a grid of the predicted share, because `cov` is 1 in all Iowa cells.
+1. **Confirm the licence.** MIT for the code and CC BY 4.0 for the data products. The PI must
+   confirm it.
 2. **Make the read faster.** MPC reads are slow because each read needs many round trips: 170
    to 790 s for a county-year. Earth Engine did the same pixel fit in 12 s. A move to Earth
    Engine changes the reader, so the source, target and pixel features must all move (#27),
@@ -237,9 +255,7 @@ Ale set this order on 2026-11-28.
    sensors, and it starts with the 2017–18 season. It also needs IBGE PAM labels (SIDRA 1612)
    and a soy mask.
 4. **US soy and winter wheat.** For wheat, do a check of the double-crop CDL codes first (#15).
-5. **Maize in Kansas, Missouri and South Dakota.** The source table exists. NASS withholds
-   25% to 30% of the maize production in Kansas and Missouri, so jdLUC gets the most value
-   here. Irrigation is not in the features, and in western Kansas this can be a large error
-   (#33). jdLUC also needs a QDANN tier between COUNTY and AGRICULTURAL DISTRICT.
+5. **Irrigation.** It is not in the features. In western Kansas, for example, this can be a large
+   error (#33).
 6. **Research.** Do a test of the domain adaptation again, with the aggregation view in
    `.claude/FUTURE.md`. Measure the GCVI offset between Landsat 7 and Landsat 8 and 9 (#30).
