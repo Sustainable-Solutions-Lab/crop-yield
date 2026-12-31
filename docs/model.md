@@ -26,7 +26,8 @@ the county inputs and the pixel inputs are the same data at two scales.
 | TIGER 2018 | US Census Bureau | County outlines | The grid of each county |
 | Ma et al. 30 m map | Earth Engine (`projects/sat-io/open-datasets/lobell-lab/VAE_QDANN_YIELD_MAP`) | Band `b1`, maize yield in kg/ha | Evaluation only |
 
-The training data are all US public domain data. The terms of gridMET need a check. The map of
+The training data are all US public domain data. For gridMET, the author has waived all rights
+(CC0, [Climatology Lab](https://www.climatologylab.org/gridmet.html)). The map of
 Ma et al. has the licence CC-BY-NC-SA. We use it only for comparison, so the outputs do not
 get its licence. SCYM is a second comparison, with a lower priority than Ma's map.
 

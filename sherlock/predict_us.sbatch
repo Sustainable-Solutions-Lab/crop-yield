@@ -1,6 +1,6 @@
 #!/bin/bash
 # The US run: every crop pixel of every county in $LIST (data/us/<crop>/counties.txt, from
-# data/us/build.py), years $FIRST-$LAST (default 2014-2023, jdLUC's YIELD_YEARS), with the
+# qdann.us), years $FIRST-$LAST (default 2014-2023, jdLUC's YIELD_YEARS), with the
 # CONUS model $MODEL. One array task per county; `predict` skips a county-year whose json
 # names this model, so resubmitting reruns only what is missing. A county without the crop in
 # a year is not read and gets a json with crop_pixels 0.
@@ -15,7 +15,7 @@
 # Once, on a login node (container setup in docs/reproduce.md; data/ is not in git):
 #   crop=maize; model=data/models/qdann_${crop}_us_2008_2023_l7_2021.pt
 #   scp from the laptop: $model, data/us/$crop/{counties.txt,states.txt,nass_${crop}_2008_2023.parquet},
-#     data/us/$crop/totals/ (one NASS pull per state, made by build.py)
+#     data/us/$crop/totals/ (one NASS pull per state, made by qdann.us)
 #   # each state's county and state totals into its --out: the anchor step reads them there,
 #   # never the API (the state row anchors counties in no county or pooled unit, #35)
 #   for s in $(cat data/us/$crop/states.txt); do mkdir -p $SCRATCH/qdann/us/$crop/$s && \
@@ -74,7 +74,7 @@ cd "$SLURM_SUBMIT_DIR"
 : "${CROP:?}" "${MODEL:?}" "${LIST:?}"
 first=${FIRST:-2014}; last=${LAST:-2023}
 line=$((${OFFSET:-0} + SLURM_ARRAY_TASK_ID + 1))
-# "<fips>" runs FIRST-LAST; "<fips> <year>" (a huge county box, build.py's BIG_PX) runs that year
+# "<fips>" runs FIRST-LAST; "<fips> <year>" (a huge county box, qdann.us's BIG_PX) runs that year
 read -r fips year < <(sed -n "${line}p" "$LIST") || true
 [ -n "$fips" ] || { echo "no line $line in $LIST"; exit 1; }
 [ -n "$year" ] && first=$year && last=$year

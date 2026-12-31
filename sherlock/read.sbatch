@@ -1,7 +1,7 @@
 #!/bin/bash
 # MPC county means (Landsat green/NIR series) for a list of county-years, one array task per
 # county, county means only (no target pixels). Used for Stage 2 (KS/MO/SD, 2008-2023) and
-# the US run (data/us/build.py). The list is $LIST (default data/stage2/reads.txt), one line
+# the US run (qdann.us). The list is $LIST (default data/stage2/reads.txt), one line
 # per county: "<fips> <year range> ...", only the county-years with a NASS label; $CROP
 # (default maize). A task skips years already on disk, so resubmitting the same array reruns
 # only what is missing. Slurm caps an array's indices (MaxArraySize, `scontrol show config`),
@@ -23,7 +23,7 @@
 #   n=$(wc -l < data/stage2/reads.txt)
 #   mkdir -p logs && sbatch --array=0-$((n - 1))%50 sherlock/read.sbatch
 #
-# The US run (data/us/build.py), e.g. crop=maize. First CropScape's CDL for 2022-2023 for every
+# The US run (qdann.us), e.g. crop=maize. First CropScape's CDL for 2022-2023 for every
 # state, ~20-40 GB, once and on $SCRATCH (tasks would each fetch their state's file at once).
 # `ln -sfn` into an existing data/cdl directory makes data/cdl/cdl instead, so move it first:
 #   [ -d data/cdl ] && [ ! -L data/cdl ] && mkdir -p $SCRATCH/qdann/cdl && \
@@ -39,7 +39,7 @@
 #       --dependency=afterany:$dep --array=0-$((n - o > 1000 ? 999 : n - o - 1))%50 sherlock/read.sbatch)
 #   done
 # and copy $SCRATCH/qdann/mpc_l7_2021/<state> for the new states to the laptop's
-# data/mpc_l7_2021/ before `build.py --join`.
+# data/mpc_l7_2021/ before `qdann.us --join`.
 #
 # Afterwards: grep logs/state_*.out for "skipping unreadable scene", copy
 # $SCRATCH/qdann/mpc_l7_2021/{20,29,46} to the laptop's data/mpc_l7_2021/, and run

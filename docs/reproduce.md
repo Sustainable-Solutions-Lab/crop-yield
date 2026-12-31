@@ -1,13 +1,17 @@
 # Reproduce the results
 
-This guide tells how to run the pipeline on your computer. It has three parts. Do them in
-order. Most users need only Parts 1 and 2.
+This guide tells how to run the pipeline on your computer. It has three parts. Most users need
+only Parts 1 and 2. To use the finished maps, you need none of them: download the maps from the
+[v1.1.0 release](https://github.com/Sustainable-Solutions-Lab/crop-yield/releases/tag/v1.1.0).
 
-| Part | What it does | Time | Main output |
-|---|---|---|---|
-| [1. Install and test](#part-1-install-and-test) | Installs the packages and runs the tests | A few minutes | None. The tests pass. |
-| [2. Make one map](#part-2-make-one-map-with-the-shipped-model) | Downloads the shipped model and maps one county-year | About 15 minutes | A 30 m yield map of Story County, 2018 |
-| [3. Build v1 again](#part-3-build-v1-again) | Builds the training table, trains the model, and maps all of Iowa, 2008–2023 | Days (less on Sherlock) | The model, the 30 m maps, the 5′ frames and the jdLUC table |
+| Part | What it does | Main output |
+|---|---|---|
+| [1. Install and test](#part-1-install-and-test) | Installs the packages and runs the tests | None. The tests pass. |
+| [2. Map one county](#part-2-map-one-county) | Downloads the released model and maps one county in one year | A 30 m yield map |
+| [3. Build the US maps again](#part-3-build-the-us-maps-again) | Builds the training table, trains the model, and maps one state or all 41, 2014–2023 | The model and the 30 m maps, scaled to NASS |
+
+The steps are the same for each state, county and year. You set these as variables at the start
+of a part. The examples use maize, the only crop with a released model.
 
 All commands start in the root folder of the repository. `data/` is not in git. The commands
 make it.
@@ -20,7 +24,7 @@ make it.
 | A NASS Quick Stats API key | For the labels and the NASS totals. Get it free from NASS. | 2, 3 |
 | Internet access to Microsoft Planetary Computer (MPC) | For Landsat and CDL. No account is necessary. | 2, 3 |
 | A Google Cloud project with Earth Engine | For the county weather only. | 3A |
-| Disk space | About 1 GB for Part 2. More than 150 GB for Part 3. | 2, 3 |
+| A SLURM cluster | The full US run is too large for one computer. The jobs in `sherlock/` are for Stanford's Sherlock. | 3A, 3C |
 
 ## Part 1: Install and test
 
@@ -40,236 +44,227 @@ make it.
 
 **Output:** none. All tests must pass.
 
-## Part 2: Make one map with the shipped model
+## Part 2: Map one county
 
-1. Download the model from the
-   [v1.0.0 release](https://github.com/Sustainable-Solutions-Lab/crop-yield/releases/tag/v1.0.0) and check it:
+1. Choose a county and a year. `COUNTY` is the five-digit FIPS code. Use a county in one of the 41
+   states of the release, and a year from 2008 to 2023. This example is New Castle County,
+   Delaware:
 
    ```bash
+   COUNTY=10003
+   YEAR=2018
+   STATE=${COUNTY:0:2}
+   MODEL=data/models/qdann_maize_us_2008_2023_l7_2021.pt
+   ```
+
+2. Download the model and check it:
+
+   ```bash
+   URL=https://github.com/Sustainable-Solutions-Lab/crop-yield/releases/download/v1.1.0
    mkdir -p data/models
-   curl -L -o data/models/qdann_maize.pt https://github.com/Sustainable-Solutions-Lab/crop-yield/releases/download/v1.0.0/qdann_maize.pt
-   curl -L -o data/models/SHA256SUMS https://github.com/Sustainable-Solutions-Lab/crop-yield/releases/download/v1.0.0/SHA256SUMS
-   (cd data/models && grep qdann_maize.pt SHA256SUMS | sha256sum -c)
+   curl -L -o "$MODEL" "$URL/$(basename "$MODEL")"
+   curl -L -o data/models/SHA256SUMS "$URL/SHA256SUMS"
+   (cd data/models && grep "$(basename "$MODEL")" SHA256SUMS | sha256sum -c)
    ```
 
    On macOS, use `shasum -a 256 -c` in place of `sha256sum -c`. The check must print `OK`.
    The model file is a pickle, so do not load it if the check fails.
 
-2. Get the NASS labels. `predict` compares its result with them:
+3. Get the NASS labels of the state. `predict` compares its result with them:
 
    ```bash
-   uv run python -m qdann.nass --crop maize --state 19 --years 2008-2023
+   uv run python -m qdann.nass --crop maize --state "$STATE" --years 2008-2023 \
+       --out "data/nass_maize_$STATE.parquet"
    ```
 
-3. Predict Story County (19169) for 2018:
+4. Make the map:
 
    ```bash
-   uv run python -m qdann.predict --crop maize --year 2018 --county 19169 --no-frames
+   uv run python -m qdann.predict --crop maize --model "$MODEL" \
+       --labels "data/nass_maize_$STATE.parquet" \
+       --year "$YEAR" --county "$COUNTY" --no-frames --out "data/predict/$STATE"
    ```
 
-   The first run downloads the gridMET files for 2018 (about 700 MB). It then reads Landsat
-   from MPC, which takes 3 to 13 minutes for one county-year.
+   The first run for a year downloads the gridMET files of that year (about 700 MB). It then reads
+   Landsat from MPC. That read took 6 minutes for this example. A large county takes longer.
 
-**Outputs:**
+**Outputs**, in `data/predict/<state>/<county>/`:
 
 | File | Contents |
 |---|---|
-| `data/models/qdann_maize.pt` | The shipped model (step 1) |
-| `data/nass_maize.parquet` | The NASS county yields for Iowa, 2008–2023 (step 2) |
-| `data/gridmet/<variable>_2018.nc` | The gridMET weather files for 2018, kept for later runs (step 3) |
-| `data/predict/19169/qdann_maize_2018.tif` | **The map.** 30 m, with the bands q50, lo and hi in t/ha. NaN off the maize pixels and on pixels with fewer than 15 clear dates. |
-| `data/predict/19169/predict_maize_2018.json` | The county mean of the prediction against NASS, the predicted share, and the model sha256 |
-| `data/predict/19169/features_maize_2018.npz` | The 27 features of each pixel, so other weights can run without a new read |
+| `qdann_maize_<year>.tif` | **The map.** 30 m, with the bands q50, lo and hi in t/ha. NaN off the maize pixels and on pixels with fewer than 15 clear dates. |
+| `predict_maize_<year>.json` | The county mean of the prediction against NASS, the predicted share, and the model sha256 |
+| `features_maize_<year>.npz` | The 27 features of each pixel, so other weights can run without a new read |
 
-To make the 5′ frames from a subset of counties, add `--allow-partial` and remove
-`--no-frames`. This step calls NASS for the totals.
+This map is **not** scaled to NASS. The released maps are scaled, and they are an average of ten
+years. To scale a map, you need all the counties of its state (Part 3C).
 
-## Part 3: Build v1 again
-
-Part 3 has three stages:
+## Part 3: Build the US maps again
 
 | Stage | What it does | Output |
 |---|---|---|
-| [3A. Build the training table](#part-3a-build-the-training-table) | Reads NASS, weather and Landsat for each county-year | `data/source_mpc_maize_2008_2023_l7_2021.parquet` |
-| [3B. Train the model](#part-3b-train-the-model) | Tunes, scores and trains the 3-seed model | `data/models/qdann_maize.pt` |
-| [3C. Map all of Iowa](#part-3c-map-all-of-iowa) | Predicts each county-year and makes the frames | The 30 m maps, the 5′ frames and the jdLUC table |
+| [3A. Build the training table](#part-3a-build-the-training-table) | Reads NASS, weather and Landsat for each county-year | `data/source_mpc_maize_us_2008_2023_l7_2021.parquet` |
+| [3B. Train the model](#part-3b-train-the-model) | Tunes, scores and trains the 3-seed model | `data/models/qdann_maize_us_2008_2023_l7_2021.pt` |
+| [3C. Make the maps](#part-3c-make-the-maps) | Predicts each county-year, scales to NASS and averages the years | One 30 m map for each county |
+
+You can start at any stage: the training table and the model are both on the release.
 
 > [!CAUTION]
-> Stage 3A writes to fixed paths in `data/`. In a copy of the repository that already has data,
-> it can replace the files behind the shipped model. Use a new clone.
+> Part 3 writes to fixed paths in `data/`. In a copy of the repository that already has data, it
+> can replace files. Use a new clone.
 
 ### Part 3A: Build the training table
 
-**Shortcut:** to train on the exact v1 inputs, skip this stage. Download
-`source_mpc_maize_2008_2023_l7_2021.parquet` from the
-[v1.0.0 release](https://github.com/Sustainable-Solutions-Lab/crop-yield/releases/tag/v1.0.0) into `data/`, and
-check it against `SHA256SUMS` as in Part 2, step 1. Then go to Part 3B.
+**Shortcut:** to train on the exact inputs of the released model, skip this stage. Download
+`source_mpc_maize_us_2008_2023_l7_2021.parquet` from the
+[v1.1.0 release](https://github.com/Sustainable-Solutions-Lab/crop-yield/releases/tag/v1.1.0) into
+`data/`, and check it against `SHA256SUMS` as in Part 2, step 2. Then go to Part 3B.
 
 <details>
-<summary><b>Show the preprocessing steps and the Sherlock setup</b></summary>
+<summary><b>Show the preprocessing steps</b></summary>
 
 &nbsp;
 
-The Landsat reads (step 4) take some days on one computer. Do them on Sherlock if possible
-(see "Run the reads on Sherlock" at the end of this section).
-
-1. Get the NASS labels, as in Part 2, step 2.
-
-2. Authenticate Earth Engine one time:
+1. Authenticate Earth Engine one time:
 
    ```bash
    uv run earthengine authenticate
    ```
 
-3. Get the county weather:
+2. Get the NASS labels and totals and the county weather, and make the lists of counties to read:
 
    ```bash
-   uv run python -m qdann.weather --crop maize --state 19 --years 2008-2023
+   uv run python -m qdann.us --crop maize
    ```
 
-4. Read the Landsat county series. Each county-year takes 3 to 13 minutes, so the 1,584
-   county-years take some days on one computer:
+3. Read the Landsat county series for each line of `data/us/maize/reads.txt`. Do this on a cluster
+   with `sherlock/read.sbatch`: the header of the job gives the commands. Then copy the results
+   into `data/mpc_l7_2021/<state>/<county>/`.
+
+   One line of the list, on your own computer, is:
 
    ```bash
-   for f in $(uv run python -c "from qdann import mpc; print(*sorted(mpc.state_counties('19')))"); do
-       uv run python -m qdann.mpc --crop maize --years 2008-2023 --county "$f" \
-           --landsat7-last 2021 --out "data/mpc/19/$f"
-   done
+   uv run python -m qdann.mpc --crop maize --years 2008-2023 --county "$COUNTY" \
+       --landsat7-last 2021 --out "data/mpc_l7_2021/${COUNTY:0:2}/$COUNTY"
    ```
 
    A read skips each year that is already on disk. If a read stops, start it again.
 
-5. Fit Eq. 2 to the series:
+4. Fit Eq. 2 to the series, and join the labels, the harmonics and the weather:
 
    ```bash
-   uv run python -m qdann.mpc --crop maize --fit data/mpc/19
+   uv run python -m qdann.us --crop maize --join
    ```
 
-6. Join the labels, the harmonics and the weather into the training table:
-
-   ```bash
-   uv run python -c "
-   import pathlib
-   from qdann import weather
-   d = pathlib.Path('data')
-   t = weather.join(labels=weather.read(d / 'nass_maize.parquet'),
-                    gcvi=weather.read(d / 'mpc/19/gcvi_mpc_maize.parquet'),
-                    weather=weather.read(d / 'gridmet_maize.parquet'), crop='maize')
-   t.to_parquet(d / 'source_mpc_maize_2008_2023_l7_2021.parquet', index=False)
-   print(len(t))"
-   ```
-
-   Keep this file name. `predict` uses `mpc` and `_l7_2021` in the name to find the reader
-   and the last Landsat 7 year. The table must have 1,526 rows.
+   The command stops if a county-year is missing. Do not change the name of the table: `predict`
+   uses `mpc` and `_l7_2021` in the name to find the reader and the last Landsat 7 year. The
+   released table has 23,138 rows.
 
 **Outputs:**
 
 | File | Contents | Step |
 |---|---|---|
-| `data/nass_maize.parquet` | NASS county yields | 1 |
-| `data/gridmet_maize.parquet` | County weather: `pr`, `srad`, `tmmn`, `tmmx`, `vpd` for May–August | 3 |
-| `data/mpc/19/<fips>/` | The Landsat green and NIR series of each county-year | 4 |
-| `data/mpc/19/gcvi_mpc_maize.parquet` | The 7 harmonic terms of each county-year | 5 |
-| `data/source_mpc_maize_2008_2023_l7_2021.parquet` | **The training table.** 1,526 county-years: labels, harmonics and weather | 6 |
-
-#### Run the reads on Sherlock
-
-Sherlock's glibc (2.17) is older than the torch, pyproj and rasterio wheels need. Thus the
-environment is built and run inside a container. Do this one time, on a login node, from the
-root folder of the repository:
-
-```bash
-apptainer pull py.sif docker://ghcr.io/astral-sh/uv:python3.14-bookworm
-apptainer exec py.sif uv sync --frozen
-apptainer exec py.sif uv run --no-sync python -c "from qdann import mpc; mpc.state_counties('19')"  # caches county shapes
-```
-
-Then submit jobs from the root folder (`sbatch sherlock/<job>.sbatch`):
-
-- `read.sbatch`: the Landsat reads (step 4). It takes its county-year list from
-  `data/stage2/reads.txt`, which is not in git.
-- `predict.sbatch`: the per-county predictions of Part 3C, step 1. It uses the same container.
-
-The header of each job lists its inputs and setup. Outputs go to `$SCRATCH`, which is purged
-after 90 days, so copy the results somewhere durable.
+| `data/us/maize/nass_maize_2008_2023.parquet` | NASS county yields | 2 |
+| `data/us/maize/totals/` | NASS county and state totals, for the scaling in Part 3C | 2 |
+| `data/us/maize/gridmet/<state>.parquet` | County weather: `pr`, `srad`, `tmmn`, `tmmx`, `vpd` for May–August | 2 |
+| `data/us/maize/reads.txt`, `counties.txt`, `states.txt` | The county-years to read, the counties to map, and their states | 2 |
+| `data/mpc_l7_2021/<state>/<county>/` | The Landsat green and NIR series of each county-year | 3 |
+| `data/source_mpc_maize_us_2008_2023_l7_2021.parquet` | **The training table**: labels, harmonics and weather | 4 |
+| `data/small_mpc_maize_us_2008_2023_l7_2021.parquet` | County-years with less than 1,000 acres of maize, kept out of the training | 4 |
 
 </details>
 
 ### Part 3B: Train the model
 
-Train and score the model:
-
 ```bash
-uv run python -m qdann.tune --crop maize --source data/source_mpc_maize_2008_2023_l7_2021.parquet
+uv run python -m qdann.tune --crop maize --name us_2008_2023_l7_2021 \
+    --source data/source_mpc_maize_us_2008_2023_l7_2021.parquet
 ```
 
-This step does about 130 short training runs. A stopped run can continue: each finished run
-is in `data/tune_maize.jsonl`. If `data/models/qdann_maize.pt` exists, `tune` stops. Add
-`--name <name>` to save under a different name.
+This step does many training runs. On a cluster, use `sherlock/tune.sbatch`, which asks for 32 CPUs
+and 16 hours. A stopped run can continue: each finished run is in `data/tune_maize.jsonl`. If the
+model file exists, `tune` stops. Use a different `--name` to keep both.
 
 **Outputs:**
 
 | File | Contents |
 |---|---|
 | `data/tune_maize.jsonl` | One line for each finished training run, for resume |
-| `data/tune_maize.json` | The chosen settings and the scores on the held-out folds |
-| `data/models/qdann_maize.pt` | **The 3-seed model** |
-| `data/models/qdann_maize.json` | The model's provenance: git commit, seeds, settings, input sha256 |
+| `data/tune_maize_us_2008_2023_l7_2021.json` | The chosen settings and the scores on the held-out folds |
+| `data/models/qdann_maize_us_2008_2023_l7_2021.pt` | **The 3-seed model** |
+| `data/models/qdann_maize_us_2008_2023_l7_2021.json` | The model's provenance: git commit, seeds, settings, input sha256 |
 
-### Part 3C: Map all of Iowa
+### Part 3C: Make the maps
 
-1. Predict each county-year. Each county-year takes 3 to 4 minutes on Sherlock and needs about
-   2 GB of memory. On Sherlock, use `predict.sbatch` (see the Sherlock setup in Part 3A).
+The scaling to NASS works on one state at a time and needs all its counties.
+
+**One state, on your own computer.** Start with a small state. A large one can take days.
+
+1. Set the variables as in Part 2, step 1, and get the labels as in Part 2, step 3. Then predict
+   each county and year:
 
    ```bash
-   for y in $(seq 2008 2023); do
-       uv run python -m qdann.predict --crop maize --year "$y" --no-frames \
-           --county $(uv run python -c "from qdann import mpc; print(*sorted(mpc.state_counties('19')))")
+   for y in $(seq 2014 2023); do
+       uv run python -m qdann.predict --crop maize --model "$MODEL" \
+           --labels "data/nass_maize_$STATE.parquet" --year "$y" --no-frames \
+           --out "data/predict/$STATE" \
+           --county $(uv run python -c "from qdann import mpc; print(*sorted(mpc.state_counties('$STATE')))")
    done
    ```
 
    A county-year with a json is done, and a new run skips it.
 
-2. Make the 5′ frames and the 30 m anchored maps for each year:
+2. Scale each year to NASS:
 
    ```bash
-   for y in $(seq 2008 2023); do
-       uv run python -m qdann.predict --crop maize --year "$y"
-       uv run python -m qdann.predict --crop maize --year "$y" --anchored-30m
+   for y in $(seq 2014 2023); do
+       uv run python -m qdann.predict --crop maize --model "$MODEL" --year "$y" \
+           --anchored-30m --out "data/predict/$STATE"
    done
    ```
 
-   The frames stop if a county is missing or comes from a different model.
+   This stops if a county is missing or comes from a different model.
 
-3. Make the county table for jdLUC with `train.jdluc_yields`. Its input is the
-   `filled_mean_q50` of each county-year json.
+3. Average the years:
 
-**Outputs** (about 130 GB in all). `<year>` is 2008 to 2023. `docs/model.md` describes each
-file in full.
+   ```bash
+   uv run python -m qdann.predict --crop maize --year 2023 --decade 2014 --out "data/predict/$STATE"
+   ```
+
+**All 41 states, on a cluster.** Use `sherlock/predict_us.sbatch`. Its header gives the commands for
+the three steps.
+
+**Outputs**, in `<out>/<county>/`:
 
 | File | Contents | Step |
 |---|---|---|
-| `data/predict/<fips>/qdann_maize_<year>.tif` | 30 m raw map: q50, lo and hi in t/ha | 1 |
-| `data/predict/<fips>/predict_maize_<year>.json` | The county mean against NASS, and the run statistics | 1 |
-| `data/predict/<fips>/features_maize_<year>.npz` | The 27 features of each pixel | 1 |
-| `data/predict/qdann-anchored_<year>_P_MAIZ.tif` | **5′ production frame, anchored to NASS.** Use this one. | 2 |
-| `data/predict/qdann-raw_<year>_P_MAIZ.tif` | 5′ production frame, not anchored. For comparison only. | 2 |
-| `data/predict/qdann_<year>_{H,cov,Ylo,Yhi}_MAIZ.tif` | 5′ harvested area, coverage, and low and high yield | 2 |
-| `data/predict/<fips>/qdann-anchored_maize_<year>.tif` | 30 m anchored map: yield in t/ha, and a flag for own prediction or county fill | 2 |
-| `qdann_yields_maize_v1.parquet` (you choose the path) | The jdLUC county table (99 counties × 16 years) | 3 |
+| `qdann_maize_<year>.tif`, `predict_maize_<year>.json`, `features_maize_<year>.npz` | The same files as in Part 2 | 1 |
+| `qdann-anchored_maize_<year>.tif` | 30 m map scaled to NASS: yield in t/ha, and a flag for own prediction or county fill | 2 |
+| `qdann-decade_maize_2014_2023.tif` | **The released map**: average yield, quality flag and year counts. The README describes the bands. | 3 |
 
-## Differences from the shipped v1
+`<out>/anchor_maize_<year>.json` gives the scaling factor of each county.
 
-- **The margin.** `tune` calibrates the interval margin on single heads: 0.31 t/ha. The shipped
-  model has the margin of the 3-seed ensemble, 0.28 t/ha. The script for that step
-  (`data/ship/ensemble.py`) is not in git.
-- **The county table and the checks.** The scripts that built the jdLUC table and the v1
-  checks (`data/ship/`) and the comparison with Ma's map (`data/compare/`) are not in git.
-  The finished jdLUC table is on the release.
-- **NASS revisions.** NASS can change its values. v1 used a NASS pull from 2026-11-25. The
-  training table on the release has that pull.
+### Set up Sherlock
+
+Sherlock's glibc (2.17) is older than the torch, pyproj and rasterio wheels need. Thus the
+environment is built and run inside a container. Do this one time, from the root folder of the
+repository:
+
+```bash
+apptainer pull py.sif docker://ghcr.io/astral-sh/uv:python3.14-bookworm
+apptainer exec py.sif uv sync --frozen
+apptainer exec py.sif uv run --no-sync python -c "from qdann import mpc; mpc.state_counties('19')"  # caches the US county shapes
+```
+
+Then submit the jobs from the root folder. The header of each job lists its inputs and setup.
+Outputs go to `$SCRATCH`, which is purged after 90 days, so copy the results somewhere durable.
+
+## Differences from the released maps
+
+- **NASS revisions.** NASS can change its values. The training table on the release has the values
+  that we used.
 - **Small numeric differences.** `train.fit` sets the seeds and uses one thread. Results on a
-  different computer can still differ by a small amount.
+  different type of CPU can still differ by a small amount.
 
-To compare your model with the shipped model, compare the scores in `data/tune_maize.json`.
-Do not compare the weights.
+To compare your model with the released model, compare the predictions or the scores. Do not compare
+the weights.
