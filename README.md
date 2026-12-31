@@ -1,4 +1,4 @@
-# Subfield crop yield mapping with QDANN's quantile-loss network, without domain adaptation
+# Subfield crop yield mapping using a quantile-loss neural network from county level yields
 
 Crop yield at every 30 m crop pixel, learned from county-level yields only. A model is trained
 on USDA NASS county-year yields with Landsat and gridMET features, then applied to individual
