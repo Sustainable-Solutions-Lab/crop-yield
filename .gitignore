@@ -28,3 +28,8 @@ py.sif
 
 # Claude Code config, notes and docs: local only
 .claude/
+
+# Preprint work: local only. The locked B test plan and its code in research/ stay tracked
+/research/*
+/paper/
+/hydrogen-findings.md
